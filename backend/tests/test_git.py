@@ -28,6 +28,48 @@ def repository_at(path: Path) -> Path:
 
 
 @pytest.mark.asyncio
+async def test_parent_start_commits_current_tree_on_its_branch(tmp_path: Path) -> None:
+    repository = repository_at(tmp_path / "repo")
+    (repository / "app.txt").write_text("existing changes\n")
+    (repository / "new.txt").write_text("new source\n")
+    (repository / ".gitignore").write_text("ignored.txt\n")
+    (repository / "ignored.txt").write_text("local only\n")
+    main = git(repository, "rev-parse", "main")
+    checkout = await GitWorkspace(repository, "carlo-Dev").start("CAR-1", "Parent")
+    assert checkout.branch == "CAR-1_parent"
+    assert git(repository, "status", "--porcelain") == ""
+    assert git(repository, "show", "HEAD:app.txt") == "existing changes"
+    assert git(repository, "show", "HEAD:new.txt") == "new source"
+    assert "ignored.txt" not in git(repository, "ls-tree", "--name-only", "HEAD").splitlines()
+    assert git(repository, "rev-parse", "main") == main
+    assert git(repository, "log", "-1", "--format=%s") == "start task: CAR-1"
+
+
+@pytest.mark.asyncio
+async def test_parent_rework_start_preserves_current_files_and_both_histories(tmp_path: Path) -> None:
+    repository = repository_at(tmp_path / "repo")
+    workspace = GitWorkspace(repository, "carlo-Dev")
+    first = await workspace.start("CAR-1", "First")
+    (repository / "first.txt").write_text("first branch\n")
+    first_head = await workspace.checkpoint(first, "first")
+    second = await workspace.prepare("CAR-2", "Second")
+    (repository / "second.txt").write_text("second branch\n")
+    second_head = await workspace.checkpoint(second, "second")
+    (repository / "pending.txt").write_text("current pending files\n")
+
+    restarted = await workspace.start("CAR-1", "First")
+
+    assert restarted.branch == first.branch
+    assert git(repository, "rev-parse", second.branch) == second_head
+    assert git(repository, "merge-base", "--is-ancestor", first_head, "HEAD") == ""
+    assert git(repository, "merge-base", "--is-ancestor", second_head, "HEAD") == ""
+    assert (repository / "second.txt").read_text() == "second branch\n"
+    assert not (repository / "first.txt").exists()
+    assert git(repository, "show", "HEAD:pending.txt") == "current pending files"
+    assert git(repository, "status", "--porcelain") == ""
+
+
+@pytest.mark.asyncio
 async def test_direct_checkout_reuses_parent_branch_and_checkpoint(
     tmp_path: Path,
 ) -> None:
@@ -182,6 +224,23 @@ async def test_promote_is_idempotent(tmp_path: Path) -> None:
 
     assert await workspace.promote(checkpoint) == checkpoint
     assert await workspace.promote(checkpoint) == checkpoint
+
+
+@pytest.mark.asyncio
+async def test_baseline_diff_includes_commits_and_pending_changes(tmp_path: Path) -> None:
+    repository = repository_at(tmp_path / "repo")
+    workspace = GitWorkspace(repository, "carlo-Dev")
+    checkout = await workspace.prepare("CAR-1", "Feature")
+    baseline = git(repository, "rev-parse", "HEAD")
+    (repository / "app.txt").write_text("changed\n")
+    before_commit = await workspace.diff_hash(checkout, base_ref=baseline)
+    git(repository, "commit", "-m", "Agent tested and committed")
+    assert await workspace.diff_hash(checkout, base_ref=baseline) == before_commit
+    assert await workspace.changed_paths(checkout, base_ref=baseline) == {"app.txt"}
+    (repository / "new.txt").write_text("pending\n")
+    assert await workspace.changed_paths(checkout, base_ref=baseline) == {"app.txt", "new.txt"}
+    assert await workspace.diff_hash(checkout, base_ref=baseline) != before_commit
+    assert await workspace.changed_paths(checkout) == {"new.txt"}
 
 
 @pytest.mark.asyncio

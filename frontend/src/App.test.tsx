@@ -28,6 +28,31 @@ afterEach(() => {
   window.history.replaceState({}, '', '/')
 })
 
+it('shows new model cost coverage and refreshes parent totals after child responses', async () => {
+  window.history.replaceState({}, '', '/?task=CAR-1')
+  const parent = { ...task, subtask_count: 1, model_cost: {
+    calls: 0, priced_calls: 0, unpriced_calls: 0, cost_usd: null as string | null,
+    currency: 'USD', started_at: null as string | null, input_tokens: 0, output_tokens: 0,
+    cache_read_tokens: 0, cache_write_tokens: 0,
+    by_model: [] as { model_provider: string | null; model: string | null; profile: string; calls: number; priced_calls: number; cost_usd: string | null }[],
+  } }
+  let receive: ((event: import('./api').Event) => void) | undefined
+  render(<App api={{ ...api, getTask: async () => ({ ...parent, model_cost: { ...parent.model_cost } }), events: (callback) => { receive = callback; return () => {} } }} />)
+  const costs = await screen.findByRole('region', { name: 'Model costs' })
+  expect(within(costs).getByText('No model calls recorded yet.')).toBeTruthy()
+  expect(within(costs).queryByText('$0.0000')).toBeNull()
+  Object.assign(parent.model_cost, {
+    calls: 3, priced_calls: 2, unpriced_calls: 1, cost_usd: '0.30', started_at: '2026-11-14T22:00:00Z',
+    input_tokens: 100, output_tokens: 50,
+    by_model: [{ model_provider: 'gpt', model: 'gpt-6.1-sol', profile: 'implementation', calls: 3, priced_calls: 2, cost_usd: '0.30' }],
+  })
+  receive?.({ sequence: 500, task_id: 'CAR-2', discovery_id: null, type: 'model.usage', created_at: '', payload: { parent_task_id: 'CAR-1' } })
+  receive?.({ sequence: 501, task_id: 'CAR-2', discovery_id: null, type: 'pi.step', created_at: '', payload: {} })
+  await waitFor(() => expect(within(costs).getByRole('status', { name: 'Model cost total' }).textContent).toContain('$0.3000'))
+  expect(within(costs).getByText(/1 call.*unknown cost/)).toBeTruthy()
+  expect(within(costs).getByText('Includes this task and its subtasks.')).toBeTruthy()
+})
+
 const task: Task = {
   id: 'CAR-1',
   project_id: 1,
@@ -124,11 +149,22 @@ const api: Api = {
   refreshPackage: async () => ({ name: 'package', revision: null }),
   deletePackage: async () => undefined,
   updateAgentProfile: async () => { throw new Error('unused') },
-  setTaskModel: async () => { throw new Error('unused') },
   events: () => () => undefined,
 }
 
 describe('CARLO board', () => {
+  it('shows durable scope warnings on the parent with their originating child', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const parent = { ...task, scope_warnings: [{
+      sequence: 42, task_id: 'CAR-1', discovery_id: null, type: 'subtask.scope_warning',
+      created_at: '2026-11-08T08:00:00Z',
+      payload: { child_id: 'CAR-2', attempt: 1, summary: 'Changed files outside the suggested task scope', paths: ['Core/Engine.swift'] },
+    }] }
+    render(<App api={{ ...api, getTask: async () => parent }} />)
+    expect(await screen.findByRole('heading', { name: 'Scope warnings' })).toBeTruthy()
+    expect(screen.getByText('Core/Engine.swift')).toBeTruthy()
+    expect(screen.getByText(/CAR-2.*attempt 1/)).toBeTruthy()
+  })
   it('places Project immediately after Board and opens the file browser', async () => {
     render(<App api={api} />)
     const navigation = await screen.findByRole('navigation', { name: 'Main views' })
@@ -971,28 +1007,61 @@ describe('CARLO board', () => {
     await waitFor(() => expect(screen.queryByRole('status', { name: 'plan saved' })).toBeNull())
   })
 
-  it('sets a concrete model override before task execution', async () => {
-    const pending = { ...task, status: 'NOT_READY' as const, stage: 'created', available_model_id: null }
-    const model: AvailableModel = {
-      id: 7, model_provider_id: 3, model_provider_name: 'OpenRouter',
-      external_id: 'openai/gpt-5.6-sol', display_name: 'GPT-5.6 Sol', status: 'AVAILABLE',
-      discovered_context_window: 262144, discovered_max_tokens: 32768,
-      context_window_override: null, max_tokens_override: null,
-      effective_context_window: 262144, effective_max_tokens: 32768,
-      reserve_tokens: 32768, keep_recent_tokens: 52428, selectable: true,
-    }
-    const setTaskModel = vi.fn(async () => ({ ...pending, available_model_id: 7 }))
-    render(<App api={{
-      ...api,
-      listTasks: async () => [pending],
-      getTask: async () => pending,
-      listModels: async () => [model],
-      setTaskModel,
-    }} />)
+  it('shows the actual coding agent and its changes without a task model selector', async () => {
+    const initial = { task_id: 'CAR-1', profile_id: 3, profile: 'implementation', provider: 'omlx', model: 'Qwen3.6', recorded_at: '2026-11-15T09:00:00Z' }
+    const expert = { task_id: 'CAR-1', profile_id: 8, profile: 'coder-expert', provider: 'OpenRouter', model: 'deepseek-v4.1', recorded_at: '2026-11-15T09:10:00Z' }
+    const pending = { ...task, status: 'READY' as const, stage: 'queued', agent_execution: expert, agent_history: [initial, initial, expert] }
+    const listModels = vi.fn(async () => [])
+    render(<App api={{ ...api, listTasks: async () => [pending], getTask: async () => pending, listModels }} />)
 
     await userEvent.click(await screen.findByRole('button', { name: /CAR-1.*Login flow/i }))
-    await userEvent.selectOptions(await screen.findByLabelText('Task model'), '7')
-    expect(setTaskModel).toHaveBeenCalledWith('CAR-1', 7)
+    const agent = await screen.findByRole('region', { name: 'Coding agent' })
+    expect(within(agent).getByText('Most recent model execution')).toBeTruthy()
+    expect(within(agent).getByText('OpenRouter · deepseek-v4.1')).toBeTruthy()
+    expect(screen.queryByLabelText('Task model')).toBeNull()
+    expect(listModels).not.toHaveBeenCalled()
+    await userEvent.click(within(agent).getByText('Agent changes'))
+    expect(within(agent).getAllByRole('listitem')).toHaveLength(2)
+    expect(within(agent).getByText(/implementation.*omlx.*Qwen3.6/)).toBeTruthy()
+    expect(within(agent).getAllByText(/coder-expert/)).toHaveLength(2)
+  })
+
+  it('refreshes the parent agent when a child starts and retains changes between children', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const first = { task_id: 'CAR-2', profile_id: 3, profile: 'implementation', provider: 'omlx', model: 'Qwen3.6' }
+    const second = { ...first, task_id: 'CAR-3' }
+    let parent = { ...task, subtask_count: 2, agent_execution: first, agent_history: [first] }
+    let receive: ((event: import('./api').Event) => void) | undefined
+    render(<App api={{ ...api, getTask: async () => parent, events: (callback) => { receive = callback; return () => {} } }} />)
+    const agent = await screen.findByRole('region', { name: 'Coding agent' })
+    expect(within(agent).getByText('Subtask CAR-2')).toBeTruthy()
+    parent = { ...parent, agent_execution: second, agent_history: [first, second] }
+    receive?.({ sequence: 500, task_id: 'CAR-3', discovery_id: null, type: 'agent.selected', created_at: '', payload: { parent_task_id: 'CAR-1' } })
+    receive?.({ sequence: 501, task_id: 'CAR-3', discovery_id: null, type: 'pi.step', created_at: '', payload: {} })
+    await waitFor(() => expect(within(agent).getByText('Subtask CAR-3')).toBeTruthy())
+    await userEvent.click(within(agent).getByText('Agent changes'))
+    expect(within(agent).getAllByRole('listitem')).toHaveLength(2)
+    expect(within(agent).getByText(/Subtask CAR-2.*implementation.*omlx/)).toBeTruthy()
+    expect(within(agent).getByText(/Subtask CAR-3.*implementation.*omlx/)).toBeTruthy()
+  })
+
+  it('labels unknown costs once and distinguishes recovered cost estimates', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const unpriced = { ...task, model_cost: {
+      calls: 1, priced_calls: 0, unpriced_calls: 1, recovered_calls: 0,
+      cost_usd: null, currency: 'USD', started_at: null,
+      input_tokens: 50, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0,
+      by_model: [{ model_provider: 'gpt', model: 'gpt-6.1-sol', profile: 'implementation', calls: 1, priced_calls: 0, cost_usd: null }],
+    } }
+    const { unmount } = render(<App api={{ ...api, getTask: async () => unpriced }} />)
+    const costs = await screen.findByRole('region', { name: 'Model costs' })
+    expect(within(costs).queryByText('Unknown + unknown')).toBeNull()
+    expect(within(costs).getAllByText('Unknown')).toHaveLength(2)
+    unmount()
+    const recovered = { ...unpriced, model_cost: { ...unpriced.model_cost, priced_calls: 1, unpriced_calls: 0, recovered_calls: 1, cost_usd: '0.002', by_model: [{ ...unpriced.model_cost.by_model[0], priced_calls: 1, cost_usd: '0.002' }] } }
+    render(<App api={{ ...api, getTask: async () => recovered }} />)
+    const recoveredCosts = await screen.findByRole('region', { name: 'Model costs' })
+    expect(within(recoveredCosts).getByText('1 call estimated from recorded tokens and currently available rates.')).toBeTruthy()
   })
 
   it('only asks for a provider API key when authentication is enabled', async () => {

@@ -501,9 +501,9 @@ async def test_agent_profile_resolution_uses_concrete_model_and_task_override(
         await session.flush()
 
         resolved = await module.resolve_agent_profile(session, profile, cipher)
-        task_resolved = await module.resolve_agent_profile(
-            session, profile, cipher, task_model_id=override.id
-        )
+        profile.available_model_id = override.id
+        await session.flush()
+        task_resolved = await module.resolve_agent_profile(session, profile, cipher)
         plan_resolved = await module.resolve_agent_profile(session, plan_profile, cipher)
         discovery_resolved = await module.resolve_agent_profile(
             session,

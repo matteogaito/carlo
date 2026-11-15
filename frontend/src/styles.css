@@ -160,8 +160,6 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .task-detail-resizer::after { content: ""; position: absolute; inset: 0 4px; background: transparent; }
 .task-detail-resizer:hover::after, .task-detail-resizer:focus-visible::after { background: var(--brass); }
 .task-detail-top { position: sticky; top: 0; z-index: 2; background: var(--paper); }
-.task-model-select { display: grid; grid-template-columns: auto minmax(180px, 1fr); align-items: center; gap: 10px; padding: 0 24px 14px; color: #657169; font: 700 9px ui-monospace, monospace; letter-spacing: .07em; text-transform: uppercase; }
-.task-model-select select { min-width: 0; border: 1px solid #98a39c; padding: 7px; color: var(--ink); background: white; text-transform: none; letter-spacing: normal; }
 .task-detail-top > header { display: flex; justify-content: space-between; padding: 22px 24px 16px; border-bottom: 1px solid var(--line); }
 .task-detail h2 { margin: 4px 0 0; font: 750 24px "Avenir Next", ui-rounded, sans-serif; }
 .task-detail h3 { margin: 0 0 8px; color: var(--pine); font: 700 10px ui-monospace, monospace; text-transform: uppercase; letter-spacing: .11em; }

@@ -4,7 +4,6 @@ import Markdown from 'react-markdown'
 import {
   AuthenticationRequired,
   httpApi,
-  type AvailableModel,
   type Api,
   type Discovery,
   type Event,
@@ -63,7 +62,6 @@ export function App({ api = httpApi }: { api?: Api }) {
   const [projects, setProjects] = useState<Project[]>([])
   const [tasks, setTasks] = useState<Task[]>([])
   const [discoveries, setDiscoveries] = useState<Discovery[]>([])
-  const [taskModels, setTaskModels] = useState<AvailableModel[]>([])
   const [selected, setSelected] = useState<Task | null>(null)
   const [connected, setConnected] = useState(false)
   const [error, setError] = useState('')
@@ -115,15 +113,20 @@ export function App({ api = httpApi }: { api?: Api }) {
     if (!user) return
     let taskRefreshTimer: number | undefined
     let discoveryRefreshTimer: number | undefined
+    let refreshSelected = false
     void refresh()
     const closeEvents = api.events(
       (event) => {
         setLastEvent(event)
         if (event.task_id) {
+          refreshSelected ||= event.task_id === selected?.id || event.payload?.parent_task_id === selected?.id
           if (taskRefreshTimer) window.clearTimeout(taskRefreshTimer)
           taskRefreshTimer = window.setTimeout(() => {
             void api.listTasks().then(setTasks)
-            if (event.task_id === selected?.id) void api.getTask(event.task_id).then(setSelected)
+            if (refreshSelected && selected) {
+              refreshSelected = false
+              void api.getTask(selected.id).then(setSelected)
+            }
           }, 150)
         }
         if (event.discovery_id && event.type.startsWith('discovery.turn.')) {
@@ -199,9 +202,7 @@ export function App({ api = httpApi }: { api?: Api }) {
 
   async function openTask(taskId: string) {
     try {
-      const [task, models] = await Promise.all([api.getTask(taskId), api.listModels()])
-      setSelected(task)
-      setTaskModels(models.filter((model) => model.selectable))
+      setSelected(await api.getTask(taskId))
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not open task')
     }
@@ -356,8 +357,6 @@ export function App({ api = httpApi }: { api?: Api }) {
               api.approvePlan(selected.id, selected.plan!.revision, selected.version)
             )}
             answerPlanning={(answer) => void act(() => api.answerPlanning(selected.id, answer))}
-            models={taskModels}
-            setModel={(modelId) => void act(() => api.setTaskModel(selected.id, modelId))}
             width={detailWidth}
             resize={setDetailWidth}
           />
@@ -523,7 +522,7 @@ function CreateStrip({ api, projects, refresh, setError, onTaskCreated }: {
   )
 }
 
-function TaskDetail({ task, close, startPlanning, replan, replanTechnical, rework, reworkChat, retry, stop, hold, resume, deleteTask, onOpenParent, approve, answerPlanning, models, setModel, width, resize }: {
+function TaskDetail({ task, close, startPlanning, replan, replanTechnical, rework, reworkChat, retry, stop, hold, resume, deleteTask, onOpenParent, approve, answerPlanning, width, resize }: {
   task: Task
   close: () => void
   startPlanning: () => void
@@ -539,8 +538,6 @@ function TaskDetail({ task, close, startPlanning, replan, replanTechnical, rewor
   onOpenParent: () => void
   approve: () => void
   answerPlanning: (answer: string) => void
-  models: AvailableModel[]
-  setModel: (modelId: number | null) => void
   width: number
   resize: (width: number) => void
 }) {
@@ -631,10 +628,6 @@ function TaskDetail({ task, close, startPlanning, replan, replanTechnical, rewor
             ? <div className="task-delete-confirm"><p>Eliminare questo Task padre e tutti i suoi subtasks? Branch e worktree nel repository restano.</p><button onClick={() => setConfirmDelete(false)}>Cancel</button><button className="danger" onClick={deleteTask}>Confirm delete</button></div>
             : <button className="danger" onClick={() => setConfirmDelete(true)}>Delete parent Task</button>)}
         </nav></details>
-        {!['IN_PROGRESS', 'TEST', 'DONE'].includes(task.status) && <label className="task-model-select">Task model<select value={task.available_model_id || ''} onChange={(event) => setModel(Number(event.target.value) || null)}>
-          <option value="">Use agent profile</option>
-          {models.map((model) => <option key={model.id} value={model.id}>{model.model_provider_name} · {model.display_name || model.external_id}</option>)}
-        </select></label>}
       </div>
       {task.stage === 'planning' && !task.planning_question && <section className="planning-live" aria-live="polite">
         <h3>Pi is planning</h3>
@@ -654,7 +647,9 @@ function TaskDetail({ task, close, startPlanning, replan, replanTechnical, rewor
           {planningEventLabel(event)}
         </p>)}
       </section>}
+      <TaskAgent task={task} />
       <TaskGoal task={task} />
+      <ModelCosts task={task} />
       {task.planning_question && <section className="planner-question">
         <h3>Planner question</h3>
         <p>{task.planning_question.text}</p>
@@ -701,13 +696,76 @@ function TaskDetail({ task, close, startPlanning, replan, replanTechnical, rewor
           <dt>Branch</dt><dd>{task.branch_name || 'Not prepared'}</dd>
           <dt>Worktree</dt><dd>{task.worktree_path || 'Not prepared'}</dd>
           <dt>Checkpoint</dt><dd>{task.checkpoint_sha || 'None'}</dd>
+          {task.start_checkpoint_sha && <><dt>Start commit</dt><dd>{task.start_checkpoint_sha}</dd></>}
         </dl>
       </section>
+      {!!task.scope_warnings?.length && <section aria-label="Scope warnings">
+        <h3>Scope warnings</h3>
+        {task.scope_warnings.map(event => <article className="evidence-row" key={event.sequence}>
+          <b>{String(event.payload.child_id || task.id)}
+            {event.payload.attempt != null ? ` · attempt ${event.payload.attempt}` : ''}
+            {event.payload.revision != null ? ` · revision ${event.payload.revision}` : ''}
+          </b>
+          <p>{String(event.payload.summary || 'Technical scope changed')}</p>
+          {typeof event.payload.reason === 'string' && <p>{event.payload.reason}</p>}
+          {Array.isArray(event.payload.paths) && <p>{event.payload.paths.join(', ')}</p>}
+          {Array.isArray(event.payload.changed_fields) && <p>Changed: {event.payload.changed_fields.join(', ')}</p>}
+        </article>)}
+      </section>}
       {!!task.events?.length && <section><h3>Activity</h3>{task.events.slice(0, 12).map((event) => (
         <p className="timeline-row" key={event.sequence}><time>{new Date(event.created_at).toLocaleTimeString()}</time><span className="event-type">{event.type.replaceAll('.', ' ')}</span>{event.type === 'pi.step' && typeof event.payload?.summary === 'string' && event.payload.summary ? <em className="event-summary">{event.payload.summary}</em> : null}</p>
       ))}</section>}
     </aside>
   )
+}
+
+function TaskAgent({ task }: { task: Task }) {
+  const agent = task.agent_execution
+  const changes = (task.agent_history || []).filter((item, index, history) => {
+    const previous = history[index - 1]
+    return !previous || previous.task_id !== item.task_id || previous.profile_id !== item.profile_id || previous.profile !== item.profile || previous.provider !== item.provider || previous.model !== item.model
+  })
+  return <section aria-label="Coding agent">
+    <h3>Coding agent</h3>
+    {agent ? <>
+      {agent.task_id !== task.id && <p>Subtask {agent.task_id}</p>}
+      <strong>{agent.profile}</strong>
+      <p>{agent.provider} · {agent.model}</p>
+      <small>{task.status === 'IN_PROGRESS' && ['planning', 'implementing', 'escalating'].includes(task.stage) ? 'Current model execution' : 'Most recent model execution'}</small>
+    </> : <p>No model execution recorded yet.</p>}
+    {changes.length > 1 && <details>
+      <summary>Agent changes</summary>
+      <ol>{changes.map((item, index) => <li key={index}>
+        {item.recorded_at && <time dateTime={item.recorded_at}>{new Date(item.recorded_at).toLocaleTimeString()} · </time>}
+        {item.task_id !== task.id && `Subtask ${item.task_id} · `}{item.profile} · {item.provider} · {item.model}
+      </li>)}</ol>
+    </details>}
+  </section>
+}
+
+function ModelCosts({ task }: { task: Task }) {
+  const cost = task.model_cost
+  if (!cost) return null
+  const dollars = (value: string | null) => {
+    if (value == null) return 'Unknown'
+    const amount = Number(value)
+    if (amount > 0 && amount < 0.000001) return '< $0.000001'
+    return `$${amount.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 6 })}`
+  }
+  return <section aria-label="Model costs">
+    <h3>Estimated API cost · USD</h3>
+    {!cost.calls ? <p>No model calls recorded yet.</p> : <>
+      <p role="status" aria-label="Model cost total"><b>{dollars(cost.cost_usd)}</b>{cost.unpriced_calls > 0 && cost.priced_calls > 0 ? ' known subtotal' : ''} · {cost.calls} calls</p>
+      {cost.unpriced_calls > 0 && <p>{cost.unpriced_calls} {cost.unpriced_calls === 1 ? 'call has' : 'calls have'} unknown cost; missing prices are excluded from the subtotal.</p>}
+      {!!cost.recovered_calls && <p>{cost.recovered_calls} {cost.recovered_calls === 1 ? 'call estimated' : 'calls estimated'} from recorded tokens and currently available rates.</p>}
+      <p>{(cost.input_tokens + cost.cache_read_tokens + cost.cache_write_tokens).toLocaleString()} input tokens · {cost.output_tokens.toLocaleString()} output tokens · {cost.cache_read_tokens.toLocaleString()} cached reads</p>
+      <table><caption>By model and role</caption><thead><tr><th>Role</th><th>Model</th><th>Calls</th><th>Estimate</th></tr></thead><tbody>
+        {cost.by_model.map((group) => <tr key={`${group.model_provider}/${group.model}/${group.profile}`}><td>{group.profile}</td><td>{group.model_provider} · {group.model || 'Unknown'}</td><td>{group.calls}</td><td>{dollars(group.cost_usd)}{group.priced_calls > 0 && group.priced_calls < group.calls ? ' + unknown' : ''}</td></tr>)}
+      </tbody></table>
+    </>}
+    {!!task.subtask_count && <p>Includes this task and its subtasks.</p>}
+    <small>New recorded calls only{cost.started_at ? `, since ${new Date(cost.started_at).toLocaleString()}` : ''}. Estimates use the captured Pi catalog rates, including cache and context tiers. Local API charges exclude hardware and electricity.</small>
+  </section>
 }
 
 function TaskGoal({ task }: { task: Task }) {

@@ -14,6 +14,7 @@ from carlo.config import Settings
 from carlo.domain import TaskStage, TaskStatus
 from carlo.models import AgentProfile, Base, Discovery, DiscoveryTurn, PlanRevision, Project, Task
 from carlo.planning import PlanPayload, proposal_source
+from carlo.model_usage import record_discovery_usage
 from tests.fakes import FakeProvider
 
 
@@ -286,11 +287,18 @@ async def test_discovery_task_creation_resolves_depends_on_by_proposal_title(tmp
         assert "created_task_id" not in detail["state"]["task_proposals"][0]
         assert (await client.post(f'/api/discoveries/{discovery["id"]}/tasks', json={"proposal_ids": ["p2"]})).status_code == 409
 
+        async with factory() as session:
+            usage = {"usage_key": "proposal:p1", "recorded_at": "2026-11-14T22:00:00+00:00", "profile": "plan", "model": "expert", "cost_usd": "0.01"}
+            await record_discovery_usage(session, discovery["id"], usage, 'p1')
+            await record_discovery_usage(session, discovery["id"], {**usage, "usage_key": "proposal:p2", "cost_usd": "0.02"}, 'p2')
+            await record_discovery_usage(session, discovery["id"], {**usage, "usage_key": "chat:1", "cost_usd": "999"})
         tasks = await client.post(f'/api/discoveries/{discovery["id"]}/tasks', json={"proposal_ids": []})
         assert tasks.status_code == 201
         task_ids = [task["id"] for task in tasks.json()]
         retry = await client.post(f'/api/discoveries/{discovery["id"]}/tasks', json={"proposal_ids": []})
         assert [task["id"] for task in retry.json()] == task_ids
+        assert (await client.get(f'/api/tasks/{task_ids[0]}')).json()['model_cost']['cost_usd'] == '0.01'
+        assert (await client.get(f'/api/tasks/{task_ids[1]}')).json()['model_cost']['cost_usd'] == '0.02'
         async with factory() as session:
             backend_task = await session.get(Task, task_ids[0])
             ui_task = await session.get(Task, task_ids[1])
@@ -583,6 +591,9 @@ async def test_rework_chat_applies_a_parent_level_split(tmp_path: Path) -> None:
         assert body["id"] == "REP-1"
         assert body["status"] == "IN_PROGRESS"
         assert body["stage"] == "implementing"
+        detail = (await client.get("/api/tasks/REP-1")).json()
+        approvals = [event for event in detail["events"] if event["type"] == "plan.approved"]
+        assert [event["payload"] for event in approvals] == [{"revision": 2, "tasks_created": 2}]
         assert body["approved_plan_revision"] == 2
 
         async with factory() as session:

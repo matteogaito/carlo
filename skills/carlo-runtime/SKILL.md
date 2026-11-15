@@ -7,6 +7,19 @@ description: Use when Pi runs commands, builds, tests, or diagnostics inside Car
 
 Pi runs inside a project-scoped filesystem sandbox. Treat the current project directory as the durable read/write boundary.
 
+## Source inspection
+
+Pi owns code analysis, repository exploration, planning, and implementation.
+CARLO passes instructions and file permissions, not pre-extracted source.
+Read the current code, callers, and tests with your tools before editing.
+Treat symbols and line ranges from a plan as inspection hints to check against
+the current checkout. CARLO does not validate programming-language syntax or
+resolve symbols for you. The package file list is guidance. Make necessary
+changes elsewhere inside the project and explain deviations; CARLO records
+scope warnings on the parent without stopping execution. Preserve the approved
+parent goal, constraints and acceptance criteria. Filesystem sandbox boundaries
+still apply.
+
 ## Files and commands
 
 - Keep logs, caches, temporary files, build products, DerivedData, result
@@ -18,6 +31,7 @@ Pi runs inside a project-scoped filesystem sandbox. Treat the current project di
 - Never use `sudo`, weaken the outer sandbox, or edit sandbox policy. When a
   required operation remains blocked, report the exact path or service.
 - Prefer the repository's existing build and test commands.
+- CARLO runs declared validation commands through `bash -o pipefail -c` in the project checkout. Quote paths and literal arguments, and preserve failing exit codes when composing checks.
 
 ## Xcode and Swift
 

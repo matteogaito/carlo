@@ -36,11 +36,12 @@ from carlo.orchestrator import (
     TaskStopRequested,
     major_deviation,
 )
-from carlo.provider import AgentProfile, AgentResult, ContextLimitError, ProviderError
+from carlo.task_start import ensure_parent_start
+from carlo.provider import AgentProfile, AgentResult, ContextLimitError, OutputLimitError, ProviderError
 from carlo.git import GitWorkspace
 from carlo.git import Checkout
 from tests.test_work_package_escalation import package as escalation_package
-from tests.fakes import add_managed_profiles
+from tests.fakes import add_managed_profiles, init_validation_repository
 
 
 @pytest.mark.asyncio
@@ -78,7 +79,65 @@ async def test_retry_feedback_ignores_failures_before_latest_verified_attempt(tm
 
 
 @pytest.mark.asyncio
+async def test_parent_start_preserves_current_code_and_warning_history(tmp_path: Path) -> None:
+    from carlo.api import _task_view
+
+    repository = repository_at(tmp_path / "repo")
+    (repository / "app.txt").write_text("base\n")
+    (repository / "inherited.txt").write_text("earlier work\n")
+    git(repository, "add", "-A")
+    git(repository, "commit", "-m", "Changes predating this parent")
+    (repository / "pending.txt").write_text("existing uncommitted work\n")
+    engine, factory = await empty_orchestration_store()
+    item = {
+        "id": "one", "title": "Update app", "position": 0, "objective": "Update app",
+        "files": [{"path": "app.txt", "mode": "edit", "reason": "Implementation"}],
+        "interfaces": ["App remains compatible"], "changes": {"app.txt": "Write done"},
+        "constraints": [], "verification": {"commands": ["grep -qx done app.txt"], "success": "Exit zero"},
+        "done_when": ["App updated"],
+    }
+    async with factory() as session:
+        await add_managed_profiles(session, "implementation", "escalation")
+        project = Project(name="Test", key="TST", repository_path=str(repository))
+        parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Build", status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING)
+        child = Task(id="TST-2", project=project, sequence=2, title="Child", goal="Update app", parent=parent, subtask_position=0, status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING, approved_plan_revision=1)
+        session.add_all([project, parent, child, PlanRevision(task=child, revision=1, brief_markdown="Brief", plan_markdown="Plan", metadata_json={"implementation_tasks": [item]})])
+        await session.flush()
+        start = await ensure_parent_start(session, parent)
+        await session.commit()
+        assert parent.checkpoint_sha is None
+        assert git(repository, "show", f"{start}:pending.txt") == "existing uncommitted work"
+        assert await ensure_parent_start(session, parent) == start
+        await session.commit()
+        assert git(repository, "rev-parse", "HEAD") == start
+
+    class Provider:
+        async def run(self, profile, instruction, cwd, session_id, on_event=None):
+            assert Path(cwd, "inherited.txt").read_text() == "earlier work\n"
+            assert Path(cwd, "pending.txt").read_text() == "existing uncommitted work\n"
+            Path(cwd, "app.txt").write_text("done\n")
+            return AgentResult(session_id, "done", (), 0)
+
+    assert await ImplementationPipeline(factory, Provider(), tmp_path / "artifacts").run("TST-2") == "validated"
+    async with factory() as session:
+        assert await session.scalar(select(Event).where(Event.type == "subtask.scope_warning")) is None
+        warning = Event(task_id="TST-1", type="subtask.scope_warning", payload={"child_id": "TST-2", "paths": ["extra.txt"]})
+        session.add(warning)
+        await session.flush()
+        session.add_all(Event(task_id="TST-1", type="activity", payload={}) for _ in range(205))
+        await session.commit()
+        view = await _task_view(session, await session.get(Task, "TST-1"), detail=True)
+        assert view["start_checkpoint_sha"] == start
+        assert len(view["events"]) == 200
+        assert all(event["type"] != "subtask.scope_warning" for event in view["events"])
+        assert len(view["scope_warnings"]) == 1
+        assert view["scope_warnings"][0]["payload"]["paths"] == ["extra.txt"]
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_last_child_runs_local_and_parent_integration_checks(tmp_path: Path) -> None:
+    init_validation_repository(tmp_path)
     engine, factory = await empty_orchestration_store()
     package = {
         "id": "final", "title": "Finish", "position": 0, "objective": "Finish feature",
@@ -123,6 +182,7 @@ async def test_last_child_runs_local_and_parent_integration_checks(tmp_path: Pat
 
 @pytest.mark.asyncio
 async def test_xcode_validation_fails_when_a_requested_test_suite_did_not_run(tmp_path: Path) -> None:
+    init_validation_repository(tmp_path)
     engine, factory = await empty_orchestration_store()
     fake_xcodebuild = tmp_path / "xcodebuild"
     fake_xcodebuild.write_text(
@@ -223,6 +283,7 @@ async def test_requested_technical_replan_restores_verified_code_before_planning
     repository = repository_at(tmp_path / "repo")
     workspace = GitWorkspace(repository, "carlo-Dev")
     checkout = await workspace.prepare("TST-1", "Parent")
+    start_checkpoint = git(repository, "rev-parse", "HEAD")
     (repository / "feature.txt").write_text("verified\n")
     checkpoint = await workspace.checkpoint(checkout, "first slice verified")
     (repository / "feature.txt").write_text("broken\n")
@@ -252,6 +313,7 @@ async def test_requested_technical_replan_restores_verified_code_before_planning
                      checkpoint_sha=checkpoint if verified else None,
                      branch_name=checkout.branch, worktree_path=str(repository))
         session.add_all([project, parent, child,
+            Event(task=parent, type="git.task_started", payload={"checkpoint": start_checkpoint}),
             PlanRevision(task=child, revision=1, brief_markdown="Brief", plan_markdown="Feature",
                          metadata_json={"implementation_tasks": [feature]}, approved_at=datetime.now(UTC)),
             PlanRevision(task=child, revision=2, brief_markdown="Old technical plan",
@@ -627,12 +689,16 @@ async def test_stopped_technical_planner_cannot_save_a_plan(tmp_path: Path, emit
 
 
 @pytest.mark.asyncio
-async def test_work_package_escalation_creates_approved_revision_only_within_scope(tmp_path: Path) -> None:
+async def test_work_package_escalation_traces_divergences_without_blocking(tmp_path: Path) -> None:
     repository = repository_at(tmp_path / "repo")
     engine, factory = await empty_orchestration_store()
     original = escalation_package()
     followup = {**original, "id": "wp-2", "title": "Ship parser", "position": 1}
-    revised = {**original, "changes": {"src/parser.py": "Handle empty input too"}}
+    original["constraints"] = ["Preservare compatibilità"]
+    original["verification"]["success"] = "Più casi verificati"
+    revised = {**original, "changes": {"src/parser.py": "Handle empty input too"},
+               "constraints": ["Preservare compatibilita"],
+               "verification": {**original["verification"], "success": "Piu casi verificati"}}
     async with factory() as session:
         project = Project(name="Test", key="TST", repository_path=str(repository), next_task_sequence=4)
         parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Parse", status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING, approved_plan_revision=1)
@@ -645,7 +711,7 @@ async def test_work_package_escalation_creates_approved_revision_only_within_sco
 
     class Provider:
         async def run(self, profile, instruction, cwd, session_id, on_event=None):
-            assert "may not raise its planning estimate above the original slice estimate" in instruction
+            assert "Scope divergences are warnings" in instruction
             assert "may be corrected or reverted without human approval" in instruction
             assert "Failing tests are not a human blocker" in instruction
             assert on_event is not None
@@ -701,16 +767,24 @@ async def test_work_package_escalation_creates_approved_revision_only_within_sco
     assert await pipeline._escalate_work_package(
         child, plan, AgentProfile("escalation", None, None, (), ()),
         Checkout("main", repository), original, "validation_failed", [],
-    ) == "blocked"
+    ) == "retry"
     async with factory() as session:
         proposal = await session.scalar(select(PlanRevision).where(PlanRevision.task_id == "TST-2", PlanRevision.revision == 3))
-        assert proposal.approved_at is None
-        assert (await session.get(Task, "TST-2")).approved_plan_revision == 2
+        assert proposal.approved_at is not None
+        assert (await session.get(Task, "TST-2")).approved_plan_revision == 3
+        warnings = (await session.scalars(select(Event).where(Event.task_id == "TST-1", Event.type == "subtask.scope_warning").order_by(Event.sequence))).all()
+        assert len(warnings) == 2
+        assert warnings[0].payload["changed_fields"] == ["changes", "constraints", "verification"]
+        assert warnings[1].payload["changed_fields"] == ["changes", "files"]
+        assert warnings[1].payload["revision"] == 3
+        # PostgreSQL timestamps share the transaction that saved the revision.
+        assert warnings[1].created_at == proposal.created_at
     await engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_revise_escalation_upgrades_model_for_expert_retry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("expert_state", ["ready", "inactive", "unconfigured"])
+async def test_revise_escalation_selects_whole_expert_profile_for_retry(tmp_path: Path, expert_state: str) -> None:
     repository = repository_at(tmp_path / "repo")
     engine, factory = await empty_orchestration_store()
     original = escalation_package()
@@ -718,19 +792,23 @@ async def test_revise_escalation_upgrades_model_for_expert_retry(tmp_path: Path)
     async with factory() as session:
         project = Project(name="Test", key="TST", repository_path=str(repository))
         parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Parse", status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING)
-        child = Task(id="TST-2", project=project, sequence=2, title="Child", goal="Parse", parent=parent, subtask_position=0, status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING, approved_plan_revision=1, available_model_id=None)
+        child = Task(id="TST-2", project=project, sequence=2, title="Child", goal="Parse", parent=parent, subtask_position=0, status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING, approved_plan_revision=1)
         plan = PlanRevision(task=child, revision=1, brief_markdown="Brief", plan_markdown="Plan", metadata_json={"implementation_tasks": [original]})
         expert_provider = ModelProvider(name="Expert", slug=f"expert-{uuid.uuid4().hex[:12]}", kind="openai-compatible", base_url="http://expert.test/v1")
         expert_model = AvailableModel(model_provider=expert_provider, external_id="expert-model", status="AVAILABLE", discovered_context_window=65_536, discovered_max_tokens=16_384)
         session.add_all([project, parent, child, plan, expert_provider, expert_model])
         await session.commit()
         expert_model_id = expert_model.id
+        coder_expert = AgentProfileRecord(name="coder-expert", provider="pi",
+            active=expert_state != "inactive",
+            available_model_id=expert_model_id if expert_state != "unconfigured" else None)
+        session.add(coder_expert)
+        await session.commit()
 
     class ReviseProvider:
         async def run(self, profile, instruction, cwd, session_id, on_event=None):
             return AgentResult(session_id, json.dumps({"action": "revise", "diagnosis": "Missing empty case", "package": revised}), (), 0)
 
-    coder_expert = AgentProfileRecord(name="coder-expert", provider="pi", available_model_id=expert_model_id)
     pipeline = ImplementationPipeline(factory, ReviseProvider(), tmp_path / "artifacts")
 
     assert await pipeline._escalate_work_package(
@@ -739,10 +817,36 @@ async def test_revise_escalation_upgrades_model_for_expert_retry(tmp_path: Path)
         escalation_count=0, coder_expert=coder_expert,
     ) == "retry"
     async with factory() as session:
-        assert (await session.get(Task, "TST-2")).available_model_id == expert_model_id
-        upgrade_event = await session.scalar(select(Event).where(Event.task_id == "TST-2", Event.type == "escalation.model_upgraded"))
+        upgrade_event = await session.scalar(select(Event).where(Event.task_id == "TST-2", Event.type == "escalation.agent_selected"))
+        if expert_state != "ready":
+            assert upgrade_event is None
+            await pipeline._select_expert("TST-2", coder_expert)
+            assert await pipeline._coding_profile_id("TST-2", AgentProfileRecord(id=99), coder_expert) == 99
+            await engine.dispose()
+            return
         assert upgrade_event is not None
-        assert upgrade_event.payload["profile"] == "coder-expert"
+        assert upgrade_event.payload == {"profile": "coder-expert", "profile_id": coder_expert.id}
+    assert await pipeline._coding_profile_id("TST-2", AgentProfileRecord(id=99), coder_expert) == coder_expert.id
+    resolved = await pipeline._resolve_profile(coder_expert.id)
+    assert resolved.name == "coder-expert"
+    assert resolved.profile_id == coder_expert.id
+    assert resolved.resolved_model.external_id == "expert-model"
+    # A later profile edit replaces the model on the next invocation.
+    async with factory() as session:
+        model = await session.get(AvailableModel, expert_model_id)
+        model.external_id = "current-expert-model"
+        await session.commit()
+    assert (await pipeline._resolve_profile(coder_expert.id)).resolved_model.external_id == "current-expert-model"
+    async with factory() as session:
+        expert = await session.get(AgentProfileRecord, coder_expert.id)
+        expert.active = False
+        await session.commit()
+    with pytest.raises(RuntimeError, match="inactive"):
+        await pipeline._resolve_profile(coder_expert.id)
+    async with factory() as session:
+        session.add(Event(task_id="TST-2", type="planning.technical.slice_advanced", payload={}))
+        await session.commit()
+    assert await pipeline._coding_profile_id("TST-2", AgentProfileRecord(id=99), coder_expert) == 99
     await engine.dispose()
 
 
@@ -788,7 +892,9 @@ async def test_automatic_package_revision_gets_new_productive_retries(tmp_path: 
     }
     revised = {**original, "changes": {"src/parser.py": "Write done"}}
     async with factory() as session:
-        await add_managed_profiles(session, "implementation", "escalation", "coder-expert")
+        profiles = await add_managed_profiles(session, "implementation", "escalation", "coder-expert")
+        profiles["coder-expert"].effort = "high"
+        profiles["coder-expert"].permissions = {"tools": ["read", "edit"]}
         project = Project(name="Test", key="TST", repository_path=str(repository))
         parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Parse", status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING)
         child = Task(id="TST-2", project=project, sequence=2, title="Child", goal="Parse", parent=parent, subtask_position=0, status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING, approved_plan_revision=1)
@@ -798,10 +904,12 @@ async def test_automatic_package_revision_gets_new_productive_retries(tmp_path: 
 
     class Provider:
         implementation_calls = 0
+        profiles_seen = []
 
         async def run(self, profile, instruction, cwd, session_id, on_event=None):
             if profile.name == "escalation":
                 return AgentResult(session_id, json.dumps({"action": "revise", "diagnosis": "Use the exact output", "package": revised}), (), 0)
+            self.profiles_seen.append(profile)
             self.implementation_calls += 1
             Path(cwd, "src/parser.py").write_text(
                 "done\n" if self.implementation_calls == 4 else "wrong\n"
@@ -811,8 +919,18 @@ async def test_automatic_package_revision_gets_new_productive_retries(tmp_path: 
     pipeline = ImplementationPipeline(factory, Provider(), tmp_path / "artifacts")
     outcome = await pipeline.run("TST-2")
     assert outcome == "validated", pipeline.provider.implementation_calls
+    assert [profile.name for profile in pipeline.provider.profiles_seen] == [
+        "implementation", "implementation", "implementation", "coder-expert",
+    ]
+    assert pipeline.provider.profiles_seen[-1].effort == "high"
+    assert pipeline.provider.profiles_seen[-1].tools == ("read", "edit")
     async with factory() as session:
         attempts = (await session.scalars(select(Attempt).where(Attempt.task_id == "TST-2").order_by(Attempt.number))).all()
+        assert attempts[-1].provider_session_id == "TST-2-coder-expert-4"
+        assert [attempt.profile_id for attempt in attempts] == [
+            profiles["implementation"].id, profiles["implementation"].id,
+            profiles["implementation"].id, profiles["coder-expert"].id,
+        ]
         assert [attempt.outcome for attempt in attempts] == [
             "validation_failed", "validation_failed", "validation_failed", "verified"
         ]
@@ -878,7 +996,52 @@ async def test_subtask_budget_stops_after_three_local_sessions_then_escalates(tm
 
 
 @pytest.mark.asyncio
-async def test_subtask_stops_before_validation_after_out_of_scope_write(tmp_path: Path) -> None:
+async def test_subtask_delegates_swift_source_inspection_to_pi(tmp_path: Path) -> None:
+    repository = repository_at(tmp_path / "repo")
+    source = repository / "FileAccessStore.swift"
+    source.write_text("public actor AccessLease { func snapshot() {} }\nstruct FileAccessStore { func snapshot() {} }\n// SOURCE_MARKER\n")
+    git(repository, "add", "-A")
+    git(repository, "commit", "-m", "Swift source")
+    git(repository, "branch", "-f", "carlo-Dev", "HEAD")
+    engine, factory = await empty_orchestration_store()
+    package = {
+        "id": "wp-1", "title": "Update lease", "position": 0,
+        "objective": "Update the lease", "files": [{"path": source.name, "mode": "edit", "reason": "Lease", "symbols": ["AccessLease", "FileAccessStore.snapshot"]}],
+        "interfaces": ["Preserve the lease"], "changes": {source.name: "Add implementation marker"},
+        "constraints": [], "verification": {"commands": ["grep -q IMPLEMENTED FileAccessStore.swift"], "success": "Exit zero"},
+        "done_when": ["Marker present"], "budget": {"max_tool_calls": 20},
+    }
+    async with factory() as session:
+        await add_managed_profiles(session, "implementation", "escalation")
+        project = Project(name="Test", key="TST", repository_path=str(repository))
+        parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Build", status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING)
+        child = Task(id="TST-2", project=project, sequence=2, title="Child", goal="Update lease", parent=parent, subtask_position=0, status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING, approved_plan_revision=1)
+        session.add_all([project, parent, child, PlanRevision(task=child, revision=1, brief_markdown="Brief", plan_markdown="Plan", metadata_json={"implementation_tasks": [package]})])
+        await session.commit()
+
+    class Provider:
+        async def run(self, profile, instruction, cwd, session_id, on_event=None):
+            assert profile.name == "implementation"
+            assert "SOURCE_MARKER" not in instruction
+            assert "AccessLease" in instruction and "FileAccessStore.snapshot" in instruction
+            assert "Read the current source using your tools" in instruction
+            await on_event({"type": "tool_execution_start", "toolName": "read", "args": {"path": source.name}})
+            current_source = Path(cwd, source.name).read_text()
+            assert "actor AccessLease" in current_source
+            Path(cwd, source.name).write_text(current_source + "// IMPLEMENTED\n")
+            return AgentResult(session_id, "Implemented after reading the source.", (), 0)
+
+    assert await ImplementationPipeline(factory, Provider(), tmp_path / "artifacts").run("TST-2") == "validated"
+    async with factory() as session:
+        assert await session.scalar(select(ValidationRun.id).where(ValidationRun.task_id == "TST-2").limit(1))
+        assert await session.scalar(select(Event).where(Event.task_id == "TST-2", Event.type == "context_pack.replan_required")) is None
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commit", [False, True])
+@pytest.mark.parametrize("divergence", ["files", "declared"])
+async def test_subtask_warns_on_parent_and_validates_after_out_of_scope_write(tmp_path: Path, commit: bool, divergence: str) -> None:
     repository = repository_at(tmp_path / "repo")
     engine, factory = await empty_orchestration_store()
     package = {
@@ -901,14 +1064,28 @@ async def test_subtask_stops_before_validation_after_out_of_scope_write(tmp_path
         async def run(self, profile, instruction, cwd, session_id, on_event=None):
             if profile.name == "escalation":
                 return AgentResult(session_id, json.dumps({"action": "blocked", "diagnosis": "Scope is incomplete"}), (), 0)
-            Path(cwd, "README.md").write_text("wrong scope\n")
-            return AgentResult(session_id, "done", (), 0)
+            if divergence == "files":
+                Path(cwd, "README.md").write_text("required supporting change\n")
+            Path(cwd, "feature.txt").write_text("done\n")
+            if commit:
+                git(Path(cwd), "add", "-A")
+                git(Path(cwd), "commit", "-m", "Agent committed outside scope")
+            output = json.dumps({"major_deviation": {"summary": "Adjusted the implementation", "reason": "Required for the goal"}}) if divergence == "declared" else "done"
+            return AgentResult(session_id, output, (), 0)
 
-    assert await ImplementationPipeline(factory, Provider(), tmp_path / "artifacts").run("TST-2") == "blocked"
+    assert await ImplementationPipeline(factory, Provider(), tmp_path / "artifacts").run("TST-2") == "validated"
     async with factory() as session:
         attempt = await session.scalar(select(Attempt).where(Attempt.task_id == "TST-2"))
-        assert attempt.outcome == "scope_violation"
-        assert await session.scalar(select(ValidationRun).where(ValidationRun.task_id == "TST-2")) is None
+        assert attempt.outcome == "verified"
+        assert attempt.checkpoint_sha
+        assert await session.scalar(select(ValidationRun).where(ValidationRun.task_id == "TST-2")) is not None
+        warning = await session.scalar(select(Event).where(Event.task_id == "TST-1", Event.type == "subtask.scope_warning"))
+        assert warning.payload["child_id"] == "TST-2"
+        assert warning.payload["attempt"] == 1
+        if divergence == "files":
+            assert warning.payload["paths"] == ["README.md"]
+        else:
+            assert warning.payload["kind"] == "declared_divergence"
     await engine.dispose()
 
 
@@ -998,7 +1175,8 @@ async def test_subtask_budget_retry_does_not_repack_partial_generated_files(tmp_
 
 
 @pytest.mark.asyncio
-async def test_subtask_retries_design_only_response_without_repository_changes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("commit", [False, True])
+async def test_subtask_validates_before_retrying_a_response_without_changes(tmp_path: Path, commit: bool) -> None:
     repository = repository_at(tmp_path / "repo")
     engine, factory = await empty_orchestration_store()
     package = {
@@ -1025,6 +1203,9 @@ async def test_subtask_retries_design_only_response_without_repository_changes(t
             if self.calls == 1:
                 return AgentResult(session_id, "Ready for approval.", (), 0)
             Path(cwd, "feature.txt").write_text("done\n")
+            if commit and self.calls == 2:
+                git(Path(cwd), "add", "-A")
+                git(Path(cwd), "commit", "-m", "Agent tested and committed")
             return AgentResult(session_id, "Implemented.", (), 0)
 
     provider = Provider()
@@ -1033,13 +1214,20 @@ async def test_subtask_retries_design_only_response_without_repository_changes(t
     assert provider.calls == 2
     async with factory() as session:
         attempts = (await session.scalars(select(Attempt).where(Attempt.task_id == "TST-2").order_by(Attempt.number))).all()
-        assert [attempt.outcome for attempt in attempts] == ["no_progress", "verified"]
+        assert [attempt.outcome for attempt in attempts] == ["validation_failed", "verified"]
+        assert await session.scalar(select(ValidationRun.id).where(ValidationRun.attempt_id == attempts[-1].id).limit(1))
+        assert attempts[-1].checkpoint_sha == git(repository, "rev-parse", "HEAD")
     await engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_subtask_retry_receives_validation_failure_output(tmp_path: Path) -> None:
+@pytest.mark.parametrize("commit", [False, True])
+@pytest.mark.parametrize("remove_existing", [False, True])
+async def test_subtask_retry_receives_validation_failure_output(tmp_path: Path, commit: bool, remove_existing: bool) -> None:
     repository = repository_at(tmp_path / "repo")
+    if remove_existing:
+        (repository / "obsolete.txt").write_text("obsolete\n")
+        git(repository, "add", "obsolete.txt")
     checker = repository / "check.sh"
     checker.write_text("#!/bin/sh\ngrep -qx good feature.txt || { echo EXPECTED_GOOD_CONTENT; exit 1; }\n")
     checker.chmod(0o755)
@@ -1054,6 +1242,9 @@ async def test_subtask_retry_receives_validation_failure_output(tmp_path: Path) 
         "constraints": [], "verification": {"commands": ["./check.sh"], "success": "Exit zero"},
         "done_when": ["Checker passes"], "budget": {"max_tool_calls": 20},
     }
+    if remove_existing:
+        package["files"].append({"path": "obsolete.txt", "mode": "edit", "reason": "Remove obsolete input"})
+        package["changes"]["obsolete.txt"] = "Remove obsolete input"
     async with factory() as session:
         await add_managed_profiles(session, "implementation", "escalation")
         project = Project(name="Test", key="TST", repository_path=str(repository))
@@ -1068,15 +1259,87 @@ async def test_subtask_retry_receives_validation_failure_output(tmp_path: Path) 
         async def run(self, profile, instruction, cwd, session_id, on_event=None):
             self.calls += 1
             if self.calls == 1:
+                if remove_existing:
+                    Path(cwd, "obsolete.txt").unlink()
                 Path(cwd, "feature.txt").write_text("bad\n")
             else:
                 assert "EXPECTED_GOOD_CONTENT" in instruction
+                if remove_existing:
+                    assert not Path(cwd, "obsolete.txt").exists()
                 Path(cwd, "feature.txt").write_text("good\n")
+            if commit:
+                git(Path(cwd), "add", "-A")
+                git(Path(cwd), "commit", "-m", "Agent result")
             return AgentResult(session_id, "Implemented.", (), 0)
 
     provider = Provider()
     assert await ImplementationPipeline(factory, provider, tmp_path / "artifacts").run("TST-2") == "validated"
     assert provider.calls == 2
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("baseline_source", ["verified", "predecessor", "parent_start"])
+@pytest.mark.parametrize("existing_start", [False, True])
+async def test_subtask_validates_existing_commit_after_restart(tmp_path: Path, baseline_source: str, existing_start: bool) -> None:
+    repository = repository_at(tmp_path / "repo")
+    checkout = await GitWorkspace(repository, "carlo-Dev").prepare("TST-1", "Parent")
+    if baseline_source != "parent_start":
+        (repository / "previous.txt").write_text("previous completed slice\n")
+        git(repository, "add", "-A")
+        git(repository, "commit", "-m", "Previous verified work")
+    baseline = git(repository, "rev-parse", "HEAD")
+    (repository / "feature.txt").write_text("done\n")
+    git(repository, "add", "-A")
+    git(repository, "commit", "-m", "Unverified agent work")
+    unverified = git(repository, "rev-parse", "HEAD")
+    engine, factory = await empty_orchestration_store()
+    package = {
+        "id": "wp-1", "title": "Create feature", "position": 0,
+        "objective": "Create feature.txt", "files": [{"path": "feature.txt", "mode": "create", "reason": "Output"}],
+        "interfaces": ["Feature exists"], "changes": {"feature.txt": "Write done"},
+        "constraints": [], "verification": {"commands": ["grep -qx done feature.txt"], "success": "Exit zero"},
+        "done_when": ["Feature exists"], "budget": {"max_tool_calls": 20},
+    }
+    async with factory() as session:
+        await add_managed_profiles(session, "implementation", "escalation")
+        project = Project(name="Test", key="TST", repository_path=str(repository))
+        parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Build", status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING)
+        child = Task(id="TST-2", project=project, sequence=2, title="Child", goal="Create feature", parent=parent,
+            subtask_position=1 if baseline_source == "predecessor" else 0,
+            status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING, approved_plan_revision=1,
+            branch_name=checkout.branch, worktree_path=str(repository), checkpoint_sha=unverified)
+        session.add_all([project, parent, child, PlanRevision(task=child, revision=1, brief_markdown="Brief", plan_markdown="Plan", metadata_json={"implementation_tasks": [package]})])
+        await session.flush()
+        if existing_start:
+            session.add(Event(task=parent, type="git.task_started", payload={"checkpoint": baseline}))
+        if baseline_source == "verified":
+            session.add(Attempt(task_id=child.id, number=1, instruction="Previous slice", outcome="verified", checkpoint_sha=baseline))
+        if baseline_source == "predecessor":
+            session.add(Task(id="TST-3", project=project, sequence=3, title="Previous", goal="Previous", parent=parent,
+                subtask_position=0, status=TaskStatus.DONE, stage=TaskStage.COMPLETE, checkpoint_sha=baseline))
+        session.add(Attempt(task_id=child.id, number=2, instruction="Interrupted validation", outcome="validation_failed", checkpoint_sha=unverified))
+        await session.commit()
+
+    class Provider:
+        calls = 0
+
+        async def run(self, profile, instruction, cwd, session_id, on_event=None):
+            assert profile.name == "implementation"
+            self.calls += 1
+            return AgentResult(session_id, "Changes already committed; ready to validate.", (), 0)
+
+    provider = Provider()
+    assert await ImplementationPipeline(factory, provider, tmp_path / "artifacts").run("TST-2") == "validated"
+    assert provider.calls == 1
+    async with factory() as session:
+        attempt = await session.scalar(select(Attempt).where(Attempt.task_id == "TST-2").order_by(Attempt.number.desc()).limit(1))
+        assert attempt.outcome == "verified"
+        if existing_start:
+            assert attempt.checkpoint_sha == unverified
+        else:
+            assert git(repository, "merge-base", "--is-ancestor", unverified, attempt.checkpoint_sha) == ""
+        assert await session.scalar(select(ValidationRun.id).where(ValidationRun.attempt_id == attempt.id).limit(1))
     await engine.dispose()
 
 
@@ -1173,6 +1436,50 @@ def test_child_implementation_instruction_contains_prompt_once() -> None:
     instruction = ImplementationPipeline._implementation_instruction(task, plan, "approved_plan")
 
     assert instruction.count(prompt) == 1
+
+
+@pytest.mark.asyncio
+async def test_truncated_output_never_reaches_passing_regression_validation(tmp_path: Path, monkeypatch) -> None:
+    from tests.test_provider import _output_limit_provider
+
+    repository = repository_at(tmp_path / "repo")
+    engine, factory = await empty_orchestration_store()
+    async with factory() as session:
+        await add_managed_profiles(session, "implementation", "escalation")
+        project = Project(name="Test", key="TST", repository_path=str(repository), integration_branch="carlo-Dev")
+        task = Task(
+            id="TST-1", project=project, sequence=1, title="Translations", goal="Create the catalog",
+            status=TaskStatus.IN_PROGRESS, stage=TaskStage.IMPLEMENTING, approved_plan_revision=1,
+        )
+        session.add_all([project, task, PlanRevision(
+            task=task, revision=1, brief_markdown="Brief", plan_markdown="Create the catalog",
+            metadata_json={"validation_commands": ["touch validation-ran.txt"]},
+        )])
+        await session.commit()
+
+    provider, _ = _output_limit_provider(tmp_path, always_truncate=True)
+    monkeypatch.setattr(provider, "_runtime", lambda *args, **kwargs: (None, {}, ()))
+    pipeline = ImplementationPipeline(factory, provider, tmp_path / "artifacts")
+    try:
+        with pytest.raises(OutputLimitError, match="output token limit"):
+            await pipeline.run("TST-1")
+
+        assert not (repository / "validation-ran.txt").exists()
+        assert (repository / "catalog.txt").read_text() == "partial work"
+        async with factory() as session:
+            assert await session.scalar(select(func.count(ValidationRun.id))) == 0
+            attempt = await session.scalar(select(Attempt))
+            assert attempt.outcome == "failed"
+            assert attempt.checkpoint_sha is None
+            task = await session.get(Task, "TST-1")
+            assert task.stage == TaskStage.IMPLEMENTING
+            events = (await session.scalars(select(Event).where(Event.type == "pi.step"))).all()
+            assert any(event.payload.get("kind") == "output_limit_retry" for event in events)
+            usage = (await session.scalars(select(Event).where(Event.type == "model.usage"))).all()
+            assert len(usage) == 2
+            assert all(event.payload["cost_usd"] is None for event in usage)
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -1831,6 +2138,7 @@ async def test_stall_escalates_then_local_validation_completes(
     class Provider:
         def __init__(self) -> None:
             self.implementation_calls = 0
+            self.models_seen = []
             self.escalation_instruction = ""
             self.implementation_skills: tuple[str, ...] = ()
 
@@ -1850,6 +2158,12 @@ async def test_stall_escalates_then_local_validation_completes(
                     (),
                     0,
                 )
+            self.models_seen.append(profile.resolved_model.external_id)
+            if self.implementation_calls == 0:
+                async with factory() as session:
+                    model = await session.get(AvailableModel, implementation.available_model_id)
+                    model.external_id = "updated-implementation"
+                    await session.commit()
             self.implementation_calls += 1
             self.implementation_skills = profile.skills
             Path(cwd, "feature.txt").write_text(
@@ -1875,6 +2189,7 @@ async def test_stall_escalates_then_local_validation_completes(
     )
     assert await Orchestrator(engine, factory, pipeline.run).run_next() == "CAR-1"
 
+    assert provider.models_seen == ["test-model", "updated-implementation", "updated-implementation"]
     async with factory() as session:
         task = await session.get(Task, "CAR-1")
         assert task.status.value == "DONE"

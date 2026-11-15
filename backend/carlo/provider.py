@@ -12,6 +12,8 @@ from typing import Any, Protocol
 
 from .maintenance import pi_process_lock
 from .execution_telemetry import ToolBudgetExceeded
+from .model_usage import model_usage_event
+from .agent_activity import agent_selection
 
 PI_JSON_EVENT_LIMIT = 4 * 1024 * 1024
 PI_RPC_JSON_EVENT_LIMIT = 8 * 1024 * 1024
@@ -25,6 +27,10 @@ class ProviderError(RuntimeError):
 
 
 class ContextLimitError(ProviderError):
+    pass
+
+
+class OutputLimitError(ProviderError):
     pass
 
 
@@ -51,6 +57,8 @@ class ResolvedModel:
     keep_recent_tokens: int
     context_window_percent: int = 100
     sampling_params: dict[str, Any] | None = None
+    pricing: dict[str, Any] | None = None
+    pricing_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +80,7 @@ class AgentProfile:
     skills: tuple[str, ...]
     resolved_model: ResolvedModel | None = None
     packages: tuple[ResolvedPiPackage | str, ...] = ()
+    profile_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +244,7 @@ class PiProvider:
             session_id,
             process,
             lambda: self._processes.pop(session_id, None),
+            profile,
         )
 
     async def run(
@@ -269,10 +279,10 @@ class PiProvider:
             str(self.session_dir),
         ]
         base_command.extend(self._profile_arguments(profile, model, external_skills))
+        base_command.extend(("--extension", str(Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs")))
         if max_tool_calls is not None:
             if max_tool_calls < 1:
                 raise ValueError("max_tool_calls must be positive")
-            base_command.extend(("--extension", str(Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs")))
         if self.debug:
             self._write_debug_replay(
                 session_id,
@@ -283,12 +293,11 @@ class PiProvider:
             )
 
         events: list[dict[str, Any]] = []
-        prompts = (
-            instruction,
-            "Continue from the compacted session and finish the current task.",
-        )
+        if on_event:
+            await on_event({"type": "agent.selected", "payload": agent_selection(profile, session_id)})
+        prompt = instruction
         tool_calls_consumed = 0
-        for retry, prompt in enumerate(prompts):
+        for retry in range(2):
             if max_tool_calls is not None and tool_calls_consumed >= max_tool_calls:
                 raise ToolBudgetExceeded(f"tool-call budget exceeded ({max_tool_calls})")
             async with pi_process_lock(self.lock_path, exclusive=False):
@@ -308,6 +317,9 @@ class PiProvider:
                 )
                 self._processes[session_id] = process
                 stderr_task = asyncio.create_task(process.stderr.read())
+                command_watcher = asyncio.create_task(self._watch_command_events(
+                    Path(runtime_environment["CARLO_COMMAND_WATCHDOG_EVENTS"]), Path(cwd), process, on_event,
+                )) if runtime_environment.get("CARLO_COMMAND_WATCHDOG_EVENTS") and on_event else None
                 attempt_events: list[dict[str, Any]] = []
                 try:
                     while True:
@@ -336,6 +348,9 @@ class PiProvider:
                         if event.get("type") == "tool_execution_start":
                             tool_calls_consumed += 1
                         if on_event:
+                            usage_event = model_usage_event(profile, session_id, event)
+                            if usage_event is not None:
+                                await on_event(usage_event)
                             await on_event(event)
                     await process.wait()
                 except BaseException:
@@ -343,6 +358,8 @@ class PiProvider:
                     raise
                 finally:
                     self._processes.pop(session_id, None)
+                    if command_watcher:
+                        await asyncio.gather(command_watcher, return_exceptions=True)
                     stderr = await stderr_task
 
             if request_diagnostics:
@@ -357,13 +374,28 @@ class PiProvider:
             events.extend(attempt_events)
             try:
                 output = _final_output(tuple(attempt_events))
-            except ContextLimitError:
+            except (ContextLimitError, OutputLimitError) as error:
                 if retry:
                     raise
-                event = {
-                    "type": "context_compaction_retry",
-                    "output": "Resuming compacted Pi session",
-                }
+                if isinstance(error, OutputLimitError):
+                    prompt = (
+                        "Your last response was truncated at the model output token limit. "
+                        "The task is not complete. Continue in this same session from the "
+                        "current project state and prior tool results; do not repeat completed actions. "
+                        "Use smaller tool calls and concise responses. Finish the requested work "
+                        "and its required checks before reporting completion. If a structured "
+                        "result is required, return the complete result, not only a fragment."
+                    )
+                    event = {
+                        "type": "output_limit_retry",
+                        "output": "Model output token limit reached; continuing the incomplete task in the same Pi session",
+                    }
+                else:
+                    prompt = "Continue from the compacted session and finish the current task."
+                    event = {
+                        "type": "context_compaction_retry",
+                        "output": "Resuming compacted Pi session",
+                    }
                 events.append(event)
                 if on_event:
                     await on_event(event)
@@ -437,6 +469,40 @@ class PiProvider:
     def status(self, session_id: str) -> str:
         process = self._processes.get(session_id)
         return "running" if process and process.returncode is None else "idle"
+
+    async def _watch_command_events(self, path, project, process, on_event) -> None:
+        offset = 0
+        active: set[int] = set()
+        shutdown_deadline = None
+        while True:
+            if not path.resolve().is_relative_to(project.resolve()):
+                return
+            if path.is_file():
+                with path.open("rb") as events:
+                    events.seek(offset)
+                    for _ in range(128):
+                        line = events.readline(16384)
+                        if not line or not line.endswith(b"\n") and len(line) < 16384:
+                            break
+                        offset = events.tell()
+                        try:
+                            event = json.loads(line)
+                        except (ValueError, UnicodeError):
+                            continue
+                        if not isinstance(event, dict) or event.get("owner_pid") != process.pid:
+                            continue
+                        kind, pid = event.get("kind"), event.get("pid")
+                        if kind not in {"started", "finished", "timed_out", "interrupted"} or not isinstance(pid, int) or pid < 1:
+                            continue
+                        active.add(pid) if kind == "started" else active.discard(pid)
+                        await on_event({"type": "command_watchdog", **event})
+            if process.returncode is not None:
+                if not active:
+                    return
+                shutdown_deadline = shutdown_deadline or asyncio.get_running_loop().time() + 7
+                if asyncio.get_running_loop().time() >= shutdown_deadline:
+                    return
+            await asyncio.sleep(0.25)
 
     def _runtime(
         self,
@@ -641,6 +707,7 @@ class PiRpcSession:
         session_id: str,
         process: asyncio.subprocess.Process,
         on_close: Callable[[], None],
+        profile: AgentProfile | None = None,
     ) -> None:
         if process.stdin is None or process.stdout is None or process.stderr is None:
             raise ProviderError("Pi RPC pipes are unavailable")
@@ -650,6 +717,7 @@ class PiRpcSession:
         self.stdout = process.stdout
         self.stderr = process.stderr
         self.on_close = on_close
+        self.profile = profile
         self._request = 0
         self._responses: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._events: asyncio.Queue[ConversationEvent | Exception] = asyncio.Queue()
@@ -663,10 +731,16 @@ class PiRpcSession:
         self, message: str, *, images: tuple[dict[str, str], ...] = ()
     ) -> AsyncIterator[ConversationEvent]:
         await self._command("prompt", message=message, images=images or None)
+        if self.profile is not None:
+            yield ConversationEvent("agent.selected", agent_selection(self.profile, self.session_id))
         while True:
             event = await self._events.get()
             if isinstance(event, Exception):
                 raise event
+            if self.profile is not None:
+                usage = model_usage_event(self.profile, self.session_id, event.payload)
+                if usage is not None:
+                    yield ConversationEvent("model.usage", usage["payload"])
             yield event
             if event.type == "agent_end":
                 return
@@ -800,6 +874,10 @@ def _final_output(events: tuple[dict[str, Any], ...]) -> str:
         message = event.get("message")
         if not isinstance(message, dict) or message.get("role") != "assistant":
             continue
+        if message.get("stopReason") == "length":
+            raise OutputLimitError(
+                "Pi response was truncated at the model output token limit; task completion is unconfirmed"
+            )
         if message.get("stopReason") == "error" and isinstance(
             message.get("errorMessage"), str
         ):

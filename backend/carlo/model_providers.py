@@ -25,6 +25,7 @@ from .models import (
     PiRuntimeSettings,
     PiPackage,
 )
+from .model_usage import model_pricing
 
 MODEL_CATALOG_LIMIT = 8 * 1024 * 1024
 MANAGED_PROFILE_PACKAGES = ("superpowers", "ponytail")
@@ -174,7 +175,6 @@ async def resolve_agent_profile(
     record: AgentProfileRecord,
     cipher: "CredentialCipher | None",
     *,
-    task_model_id: int | None = None,
     extra_skills: tuple[str, ...] = (),
     default_tools: tuple[str, ...] = ("read", "grep", "find", "ls"),
     workflow_skill: str | None = None,
@@ -254,7 +254,7 @@ async def resolve_agent_profile(
     unknown_skills = sorted(set(skills) - available_profile_skills())
     if unknown_skills:
         raise ModelProviderError(f"agent profile has unknown skills: {', '.join(unknown_skills)}")
-    model_id = task_model_id or record.available_model_id
+    model_id = record.available_model_id
     if model_id is None:
         raise ModelProviderError("agent profile has no managed model")
     provider: ModelProvider | None = None
@@ -309,13 +309,17 @@ async def resolve_agent_profile(
             if getattr(package, "identity", package) != "superpowers"
         )
     is_omlx = provider.slug == "omlx"
+    pricing, pricing_source = model_pricing(provider.base_url, model.external_id, provider.slug)
     return AgentProfile(
+        profile_id=record.id,
         name=record.name,
         model=None,
         effort="off" if is_omlx else record.effort,
         tools=tools,
         skills=skills,
         resolved_model=ResolvedModel(
+            pricing=pricing,
+            pricing_source=pricing_source,
             model_provider_id=provider.id,
             available_model_id=model.id,
             provider_slug=provider.slug,
@@ -344,6 +348,8 @@ def model_runtime_evidence(profile: Any) -> dict[str, Any] | None:
     if model is None:
         return None
     return {
+        "profile": profile.name,
+        "profile_id": profile.profile_id,
         "model_provider_id": model.model_provider_id,
         "available_model_id": model.available_model_id,
         "model_provider": model.provider_slug,
@@ -356,10 +362,10 @@ def model_runtime_evidence(profile: Any) -> dict[str, Any] | None:
 
 
 async def implementation_planning_target(
-    session: AsyncSession, task_model_id: int | None = None,
+    session: AsyncSession,
 ) -> dict[str, Any]:
     record = await session.scalar(select(AgentProfileRecord).where(AgentProfileRecord.name == "implementation"))
-    model_id = task_model_id or (record.available_model_id if record else None)
+    model_id = record.available_model_id if record else None
     model = await session.get(AvailableModel, model_id) if model_id else None
     if record is None or model is None or model.effective_context_window is None:
         return {}

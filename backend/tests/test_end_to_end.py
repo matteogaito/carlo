@@ -141,7 +141,8 @@ async def test_goal_reaches_done_through_api_planning_worker_and_validation(
         assert detail["status"] == "DONE"
         child = (await client.get("/api/tasks/CAR-2")).json()
         assert "Objective: Create feature.txt containing done." in implementation_instructions[0]
-        assert "File: feature.txt (create; not yet present)" in implementation_instructions[0]
+        assert "File: feature.txt (create;" in implementation_instructions[0]
+        assert "Read the current source using your tools" in implementation_instructions[0]
         assert "Verification commands:" in implementation_instructions[0]
         assert child["branch_name"] == "CAR-1_feature"
         assert child["checkpoint_sha"]

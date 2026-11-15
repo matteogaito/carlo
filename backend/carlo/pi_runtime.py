@@ -158,7 +158,7 @@ class PiRuntimeSnapshotBuilder:
                                     if model.sampling_params is not None
                                     else {}
                                 ),
-                                "cost": {
+                                "cost": model.pricing if model.pricing is not None else {
                                     "input": 0,
                                     "output": 0,
                                     "cacheRead": 0,
@@ -187,6 +187,14 @@ class PiRuntimeSnapshotBuilder:
         environment = (
             {"CARLO_PI_MODEL_API_KEY": model.api_key} if model.api_key else {}
         )
+        command_bin: Path | None = None
+        if project is not None:
+            command_bin = agent_dir / "bin"
+            command_bin.mkdir(exist_ok=True)
+            command_runner = command_bin / "carlo-command-runner.py"
+            command_runner.write_text((Path(__file__).resolve().parents[2] / "scripts" / "carlo-command-runner.py").read_text())
+            environment["CARLO_COMMAND_RUNNER"] = str(command_runner)
+            environment["CARLO_COMMAND_WATCHDOG_EVENTS"] = str(project.resolve() / ".carlo" / "command-watchdog" / f"{session_id}.jsonl")
         xcode_bin: Path | None = None
         if xcode_read_paths:
             xcode_bin = agent_dir / "bin"
@@ -234,7 +242,7 @@ class PiRuntimeSnapshotBuilder:
                         project_path,
                         *gitconfig_paths,
                         *xcode_read_paths,
-                        *([str(xcode_bin)] if xcode_bin else []),
+                        *([str(command_bin)] if command_bin else []),
                         *(str(path.resolve()) for path in read_paths),
                         *(str(Path(package.artifact_path).resolve()) for package in packages),
                     ],

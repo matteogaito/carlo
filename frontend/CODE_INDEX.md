@@ -1,5 +1,23 @@
 # Frontend code index
 
+## Agent execution visibility
+
+Task details show the selected agent and model from recorded invocations, with
+recent changes and explicit child IDs on the parent. Model selection is available
+only in agent settings. Child selection events refresh the parent's detail.
+
+- Agent evidence and history: `src/App.tsx::TaskAgent`
+- Profile model configuration: `src/SettingsView.tsx`
+- API evidence shape: `src/api.ts::AgentExecution`
+
+## Model cost visibility
+
+Task details show estimated USD API costs, model/role breakdown, token counts and unpriced-call coverage. Parent totals include child usage and refresh on child usage events, even when later child activity shares the same refresh batch. Empty history is shown as unrecorded rather than zero cost. Tracking applies to new recorded task calls; hardware, electricity and unattached Discovery chats are excluded.
+
+- Cost display and estimate precision: `src/App.tsx::ModelCosts`
+- Parent refresh: `src/App.tsx::App`
+- API summary shape: `src/api.ts::Task.model_cost`
+
 ## Project files and documentation
 
 Project reads the selected project's working copy through a folder tree. Markdown links and Kor references open local source; Mermaid diagrams render in an isolated preview.

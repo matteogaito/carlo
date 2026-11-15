@@ -25,6 +25,40 @@ class GitWorkspace:
         self.repository = repository.resolve()
         self.integration_branch = integration_branch
 
+    async def start(self, task_id: str, title: str) -> Checkout:
+        """Snapshot the current files before the first technical planner reads them."""
+        if not (self.repository / ".git").is_dir():
+            raise GitError("registered project is not a direct Git checkout")
+        ensure_local_exclude(self.repository)
+        branch = parent_branch_name(task_id, title)
+        current = await self._git("branch", "--show-current", cwd=self.repository)
+        if current != branch:
+            if await self._git_status("show-ref", "--verify", f"refs/heads/{branch}", cwd=self.repository) == 0:
+                previous = await self._git("rev-parse", branch, cwd=self.repository)
+                head = await self._git("rev-parse", "HEAD", cwd=self.repository)
+                await self._git("add", "-A", cwd=self.repository)
+                tree = await self._git("write-tree", cwd=self.repository)
+                parents = ["-p", head]
+                if previous != head:
+                    parents.extend(["-p", previous])
+                # Preserve both histories while snapshotting the current files exactly.
+                checkpoint = await self._git(
+                    "-c", "user.name=CARLO", "-c", "user.email=carlo@local",
+                    "commit-tree", tree, *parents, "-m", f"start task: {task_id}", cwd=self.repository,
+                )
+                await self._git("update-ref", f"refs/heads/{branch}", checkpoint, previous, cwd=self.repository)
+                await self._git("symbolic-ref", "HEAD", f"refs/heads/{branch}", cwd=self.repository)
+                await self._ensure_integration_branch()
+                return Checkout(branch, self.repository)
+            await self._git("switch", "-c", branch, cwd=self.repository)
+        await self._git("add", "-A", cwd=self.repository)
+        await self._git(
+            "-c", "user.name=CARLO", "-c", "user.email=carlo@local",
+            "commit", "--allow-empty", "-m", f"start task: {task_id}", cwd=self.repository,
+        )
+        await self._ensure_integration_branch()
+        return Checkout(branch, self.repository)
+
     async def prepare(
         self,
         task_id: str,
@@ -144,17 +178,22 @@ class GitWorkspace:
         )
         return checkpoint
 
-    async def diff_hash(self, checkout: Checkout) -> str:
+    async def diff_hash(self, checkout: Checkout, *, base_ref: str | None = None) -> str:
         await self._validate(checkout)
         await self._git("add", "-A", cwd=checkout.path)
-        diff = await self._git("diff", "--cached", "--binary", cwd=checkout.path)
+        diff = await self._git("diff", "--cached", "--binary", base_ref or "HEAD", "--", cwd=checkout.path)
         return hashlib.sha256(diff.encode()).hexdigest()
 
-    async def changed_paths(self, checkout: Checkout) -> set[str]:
+    async def tree_hash(self, checkout: Checkout) -> str:
+        await self._validate(checkout)
+        await self._git("add", "-A", cwd=checkout.path)
+        return await self._git("write-tree", cwd=checkout.path)
+
+    async def changed_paths(self, checkout: Checkout, *, base_ref: str | None = None) -> set[str]:
         await self._validate(checkout)
         await self._git("add", "-A", cwd=checkout.path)
         output = await self._git(
-            "diff", "--cached", "--name-only", "-z", cwd=checkout.path
+            "diff", "--cached", "--name-only", "--no-renames", "-z", base_ref or "HEAD", "--", cwd=checkout.path
         )
         return {path for path in output.split("\0") if path}
 

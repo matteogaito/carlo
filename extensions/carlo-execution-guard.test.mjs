@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import guard from "./carlo-execution-guard.mjs";
 
 test("blocks the next tool before it executes", () => {
@@ -13,6 +17,33 @@ test("blocks the next tool before it executes", () => {
     block: true, reason: "Carlo tool-call budget exceeded (2)",
   });
   assert.equal(aborted, true);
+});
+
+test("caps bash deadlines and wraps without replacing the sandbox tool", () => {
+  const previous = process.env.CARLO_COMMAND_RUNNER;
+  const directory = mkdtempSync(join(tmpdir(), "carlo-command '"));
+  const runner = join(directory, 'command-runner.py');
+  copyFileSync(new URL('../scripts/carlo-command-runner.py', import.meta.url), runner);
+  process.env.CARLO_COMMAND_RUNNER = runner;
+  try {
+    const handlers = {};
+    guard({ on(name, handler) { handlers[name] = handler; } });
+    const call = { toolName: 'bash', input: { command: "printf '%s' 'original value'", timeout: 4000 } };
+    handlers.tool_call(call);
+    assert.equal(call.input.timeout, 1800);
+    assert.match(call.input.command, /command-runner\.py/);
+    assert.match(call.input.command, /--owner/);
+    const result = spawnSync('/bin/bash', ['-c', call.input.command], { encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, 'original value');
+    const shorter = { toolName: 'bash', input: { command: 'echo short', timeout: 30 } };
+    handlers.tool_call(shorter);
+    assert.equal(shorter.input.timeout, 30);
+  } finally {
+    if (previous === undefined) delete process.env.CARLO_COMMAND_RUNNER;
+    else process.env.CARLO_COMMAND_RUNNER = previous;
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("request diagnostics omit content and credentials", () => {

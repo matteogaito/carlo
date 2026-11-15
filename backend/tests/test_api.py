@@ -244,6 +244,7 @@ async def test_parent_replan_uses_child_failure_evidence_without_changing_childr
 ) -> None:
     repository = tmp_path / "repo"
     repository.mkdir()
+    subprocess.run(["git", "init", "-b", "main", str(repository)], check=True, capture_output=True)
     engine = create_async_engine("postgresql+psycopg:///carlo_test")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)

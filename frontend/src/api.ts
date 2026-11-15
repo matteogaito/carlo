@@ -80,6 +80,16 @@ export interface Plan {
   approved_at: string | null
 }
 
+export interface AgentExecution {
+  task_id: string
+  profile_id: number | null
+  profile: string
+  provider: string
+  model: string
+  recorded_at?: string
+  session_id?: string
+}
+
 export interface Task {
   id: string
   project_id: number
@@ -104,7 +114,8 @@ export interface Task {
   replan_allowed?: boolean
   technical_replan_allowed?: boolean
   delete_allowed?: boolean
-  available_model_id?: number | null
+  agent_execution?: AgentExecution | null
+  agent_history?: AgentExecution[]
   used_skills?: string[]
   skill_revisions?: Record<string, string[]>
   loaded_packages?: Record<string, string[]>
@@ -134,6 +145,22 @@ export interface Task {
     created_at: string
   }[]
   events?: Event[]
+  scope_warnings?: Event[]
+  start_checkpoint_sha?: string | null
+  model_cost?: {
+    calls: number
+    priced_calls: number
+    unpriced_calls: number
+    recovered_calls?: number
+    cost_usd: string | null
+    currency: string
+    started_at: string | null
+    input_tokens: number
+    output_tokens: number
+    cache_read_tokens: number
+    cache_write_tokens: number
+    by_model: { model_provider: string | null; model: string | null; profile: string; calls: number; priced_calls: number; cost_usd: string | null }[]
+  }
 }
 
 export interface DiscoveryProposal {
@@ -433,7 +460,6 @@ export interface Api {
   refreshPackage(id: number): Promise<AgentPackage>
   deletePackage(id: number): Promise<void>
   updateAgentProfile(name: string, input: Partial<AgentProfileSettings>): Promise<AgentProfileSettings>
-  setTaskModel(id: string, availableModelId: number | null): Promise<Task>
   events(
     onEvent: (event: Event) => void,
     onStatus?: (connected: boolean) => void,
@@ -573,9 +599,6 @@ export const httpApi: Api = {
   deletePackage: (id) => request(`/api/settings/pi-packages/${id}`, { method: 'DELETE' }),
   updateAgentProfile: (name, input) => request(`/api/agent-profiles/${encodeURIComponent(name)}`, {
     method: 'PATCH', body: JSON.stringify(input),
-  }),
-  setTaskModel: (id, availableModelId) => request(`/api/tasks/${id}/model`, {
-    method: 'PATCH', body: JSON.stringify({ available_model_id: availableModelId }),
   }),
   events(onEvent, onStatus, onAuthenticationRequired) {
     let closed = false

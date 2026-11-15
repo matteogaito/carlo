@@ -147,6 +147,8 @@ def format_event(event: Event, app_origin: str = "") -> tuple[str, str]:
         else "info"
     )
     label = LABELS.get(event.type, event.type.replace(".", " ").capitalize())
+    if event.type == "plan.approved" and "tasks_created" in event.payload:
+        label += f", {event.payload['tasks_created']} tasks created"
     identity = event.task_id or "CARLO"
     lines = [f"[{severity.upper()}] {identity} — {label}"]
     for key in DETAIL_FIELDS.get(event.type, ()):
@@ -235,7 +237,24 @@ class TelegramNotifier:
             if delivery.next_attempt_at is not None and delivery.next_attempt_at > now:
                 return False
 
-            if event.type not in NOTIFY_EVENTS:
+            automatic_child_event = (
+                event.type in {"task.created", "plan.approved"}
+                and event.payload.get("source") == "plan"
+            )
+            if (
+                event.type == "plan.approved"
+                and "source" not in event.payload
+                and "tasks_created" not in event.payload
+                and event.payload.get("revision") == 1
+                and event.task_id is not None
+            ):
+                # Pending approvals written before child events carried their source.
+                task = await session.get(Task, event.task_id)
+                automatic_child_event = (
+                    task is not None and task.parent_task_id is not None
+                    and task.created_source == "plan"
+                )
+            if event.type not in NOTIFY_EVENTS or automatic_child_event:
                 delivery.status = "skipped"
                 cursor.last_sequence = event.sequence
                 await session.commit()

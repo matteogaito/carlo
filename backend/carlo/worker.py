@@ -62,6 +62,8 @@ async def _run_implementation_with_stop(
                     await provider.stop_tasks(task_ids)
                 except Exception:
                     logger.exception("could not stop Pi sessions for %s", task_id)
+                running.cancel()
+                return
             except Exception:
                 logger.exception("could not check stop state for %s", task_id)
 

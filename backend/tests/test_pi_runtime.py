@@ -237,7 +237,9 @@ def test_pi_runtime_sandboxes_to_absolute_project_and_reads_gitconfig(
         "filesystem"
     ]
 
-    assert filesystem["allowRead"] == [str(project.resolve()), str(home / ".gitconfig")]
+    assert filesystem["allowRead"] == [
+        str(project.resolve()), str(home / ".gitconfig"), str(snapshot.agent_dir / "bin"),
+    ]
     assert filesystem["allowWrite"] == [str(project.resolve()), str(user_temp.resolve())]
 
 

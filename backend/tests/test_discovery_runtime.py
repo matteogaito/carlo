@@ -91,6 +91,26 @@ class Provider:
 
 
 @pytest.mark.asyncio
+async def test_cached_conversation_reopens_when_profile_changes(tmp_path: Path):
+    from dataclasses import replace
+    from carlo.provider import AgentProfile as RuntimeProfile
+
+    provider = Provider()
+    runtime = DiscoveryRuntime(None, provider, Path("/guard.mjs"))
+    profile = RuntimeProfile("plan", "first", "low", ("read",), ())
+    args = (str(tmp_path), "discovery-test", [], tmp_path, Path("/guard.mjs"))
+    first = await runtime._acquire(1, 1, profile, *args)
+    first.busy = False
+    unchanged = await runtime._acquire(1, 1, profile, *args)
+    assert unchanged is first
+    unchanged.busy = False
+    changed = await runtime._acquire(1, 1, replace(profile, model="second"), *args)
+    assert changed is not first
+    assert [item.model for item in provider.profiles] == ["first", "second"]
+    await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_discovery_candidates_use_canonical_planner_and_keep_unchanged_drafts(tmp_path: Path) -> None:
     engine = create_async_engine("postgresql+psycopg:///carlo_test")
     async with engine.begin() as connection:
@@ -118,7 +138,16 @@ async def test_discovery_candidates_use_canonical_planner_and_keep_unchanged_dra
             "done_when": ["Tests pass"],
         }],
     }}
-    provider = FakeProvider(json.dumps(output))
+    class CostProvider(FakeProvider):
+        async def run(self, profile, instruction, cwd, session_id, on_event=None):
+            result = await super().run(profile, instruction, cwd, session_id, on_event)
+            await on_event({"type": "model.usage", "payload": {
+                "usage_key": session_id, "recorded_at": "2026-11-14T22:00:00+00:00",
+                "profile": "plan", "model": "expert", "cost_usd": "0.01",
+            }})
+            return result
+
+    provider = CostProvider(json.dumps(output))
     runtime = DiscoveryRuntime(factory, provider, Path("/guard.mjs"))
     await runtime._plan_candidates(discovery_id)
     async with factory() as session:
@@ -126,6 +155,8 @@ async def test_discovery_candidates_use_canonical_planner_and_keep_unchanged_dra
         proposals = deepcopy(discovery.state["task_proposals"])
         assert [item["plan_draft"]["metadata"]["implementation_tasks"][0]["title"] for item in proposals] == ["Implement", "Implement"]
         assert len(provider.calls) == 2
+        usage = (await session.scalars(select(Event).where(Event.discovery_id == discovery_id, Event.type == "model.usage"))).all()
+        assert sorted(event.payload['proposal_id'] for event in usage) == ['api', 'ui']
         assert all(call[0].name == "plan" for call in provider.calls)
         old_ui_source = proposals[1]["draft_source"]
         proposals[0]["megaprompt"] = "Build a revised API"
@@ -264,6 +295,10 @@ class ReworkSession(Session):
     async def prompt(self, message):
         assert "Failed task" in message
         assert "Missing empty case" in message
+        yield ConversationEvent("model.usage", {
+            "usage_key": "rework-response:1", "recorded_at": "2026-11-14T22:00:00+00:00",
+            "profile": "escalation", "model": "expert", "cost_usd": "0.02",
+        })
         yield ConversationEvent("message_update", {"delta": "Agreed, revising the package."})
         yield ConversationEvent("tool_execution_end", {"toolName": "task_fix_proposal", "result": {"details": {
             "action": "revise_task",
@@ -326,6 +361,9 @@ async def test_discovery_rework_mode_uses_task_context_and_fix_proposal_tool(tmp
         assert proposal["action"] == "revise_task"
         assert proposal["package"] == {"id": "wp-1", "title": "Fix archive"}
         assert proposal["packages"] == []
+        usage = await session.scalar(select(Event).where(Event.discovery_id == discovery_id, Event.type == "model.usage"))
+        assert usage.task_id == discovery.task_id
+        assert usage.payload["cost_usd"] == "0.02"
     await runtime.close()
     await engine.dispose()
 
@@ -637,7 +675,7 @@ async def test_discovery_stop_cannot_be_overwritten_by_late_agent_output(tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_discovery_restart_keeps_its_original_managed_model(tmp_path: Path) -> None:
+async def test_discovery_restart_uses_current_profile_model(tmp_path: Path) -> None:
     engine = create_async_engine("postgresql+psycopg:///carlo_test")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
@@ -723,7 +761,7 @@ async def test_discovery_restart_keeps_its_original_managed_model(tmp_path: Path
     await restarted.run_next()
 
     assert first_process.profiles[0].resolved_model.external_id == "first"
-    assert second_process.profiles[0].resolved_model.external_id == "first"
+    assert second_process.profiles[0].resolved_model.external_id == "second"
     assert {"carlo-runtime", "carlo-discovery", "frontend-design"} <= set(
         first_process.profiles[0].skills
     )

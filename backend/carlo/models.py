@@ -404,9 +404,6 @@ class Task(TimestampMixin, Base):
     active_profile_id: Mapped[int | None] = mapped_column(
         ForeignKey("agent_profiles.id")
     )
-    available_model_id: Mapped[int | None] = mapped_column(
-        ForeignKey("available_models.id", ondelete="RESTRICT")
-    )
     planning_session_id: Mapped[str | None] = mapped_column(String(160))
     planning_cursor: Mapped[str | None] = mapped_column(String(160))
     planning_question: Mapped[dict[str, Any] | None] = mapped_column(JSONB)

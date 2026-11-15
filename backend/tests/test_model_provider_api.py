@@ -15,6 +15,7 @@ from carlo.models import (
     AgentProfilePackage,
     AvailableModel,
     Base,
+    Event,
     ModelProvider,
     PiPackage,
     Project,
@@ -22,6 +23,146 @@ from carlo.models import (
 )
 from carlo.pi_packages import InstalledPiPackage
 from tests.fakes import FakeProvider
+from carlo.model_usage import record_model_usage
+from carlo.provider import AgentResult
+
+
+@pytest.mark.asyncio
+async def test_task_costs_sum_parent_children_and_unknown_calls_without_history_backfill(settings_app):
+    app, factory, _ = settings_app
+    async with factory() as session:
+        project = Project(name="Costs", key="CST", repository_path="/tmp/costs")
+        parent = Task(id="CST-1", project=project, sequence=1, title="Parent", goal="Build")
+        child = Task(id="CST-2", project=project, sequence=2, title="Child", goal="Build", parent=parent, subtask_position=0)
+        unrelated = Task(id="CST-3", project=project, sequence=3, title="Other", goal="Other")
+        session.add_all([project, parent, child, unrelated])
+        await session.commit()
+        payload = {"usage_key": "plan:1", "recorded_at": "2026-11-14T22:00:00+00:00", "profile": "plan", "model_provider": "gpt", "model": "example", "cost_usd": "0.01", "input_tokens": 100}
+        await record_model_usage(session, parent.id, payload)
+        await record_model_usage(session, child.id, {**payload, "usage_key": "child:1", "profile": "implementation", "cost_usd": "0.02"})
+        await record_model_usage(session, child.id, {**payload, "usage_key": "child:1", "cost_usd": "999"})
+        await record_model_usage(session, child.id, {**payload, "usage_key": "child:2", "cost_usd": None})
+        await record_model_usage(session, unrelated.id, {**payload, "usage_key": "unrelated:1", "cost_usd": "999"})
+        session.add(Event(task_id=parent.id, type="pi.step", payload={"cost_usd": "999"}))
+        await session.commit()
+        recorded = await session.scalar(select(Event).where(Event.task_id == child.id, Event.type == "model.usage"))
+        assert recorded.payload["parent_task_id"] == parent.id
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        parent_view = await client.get("/api/tasks/CST-1")
+        child_view = await client.get("/api/tasks/CST-2")
+    assert parent_view.status_code == child_view.status_code == 200
+    total = parent_view.json()["model_cost"]
+    assert total["cost_usd"] == "0.03"
+    assert (total["calls"], total["priced_calls"], total["unpriced_calls"]) == (3, 2, 1)
+    assert total["input_tokens"] == 300
+    assert child_view.json()["model_cost"]["cost_usd"] == "0.02"
+
+
+@pytest.mark.asyncio
+async def test_failed_planning_preserves_the_cost_of_each_format_retry(settings_app, monkeypatch, tmp_path):
+    app, factory, _ = settings_app
+    async with factory() as session:
+        provider = ModelProvider(name="Test", slug="test", kind="openai-compatible", base_url="http://model.test/v1")
+        model = AvailableModel(model_provider=provider, external_id="example", discovered_context_window=65536, discovered_max_tokens=16384)
+        project = Project(name="Plan", key="PLN", repository_path=str(tmp_path))
+        task = Task(id="PLN-1", project=project, sequence=1, title="Plan", goal="Build")
+        profile = AgentProfile(name="plan", provider="pi", available_model_id=None)
+        session.add_all([provider, model, project, task, profile])
+        await session.flush()
+        profile.available_model_id = model.id
+        await session.commit()
+
+    async def invalid_plan(self, profile, instruction, cwd, session_id, on_event=None):
+        await on_event({"type": "model.usage", "payload": {
+            "usage_key": session_id, "recorded_at": "2026-11-14T22:00:00+00:00", "profile": "plan",
+            "model_provider": "test", "model": "example", "cost_usd": "0.01",
+        }})
+        return AgentResult(session_id, 'invalid plan', (), 0)
+
+    monkeypatch.setattr(FakeProvider, 'run', invalid_plan)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        client.headers['Origin'] = 'http://test'
+        result = await client.post('/api/tasks/PLN-1/plan')
+        assert result.status_code == 502
+        result = await client.get('/api/tasks/PLN-1')
+    assert result.json()['model_cost']['calls'] == 3
+    assert result.json()['model_cost']['cost_usd'] == '0.03'
+
+
+@pytest.mark.asyncio
+async def test_task_exposes_actual_agent_transitions(settings_app):
+    app, factory, _ = settings_app
+    async with factory() as session:
+        project = Project(name="Agents", key="AGT", repository_path="/tmp/agents")
+        parent = Task(id="AGT-1", project=project, sequence=1, title="Parent", goal="Build")
+        task = Task(id="AGT-2", project=project, sequence=2, title="Task", goal="Build", parent=parent, subtask_position=0)
+        session.add_all([project, parent, task])
+        await session.flush()
+        session.add(Event(task=parent, type="agent.selected", payload={
+            "profile_id": 11, "profile": "plan", "provider": "openai",
+            "model": "gpt", "session_id": "planning",
+        }))
+        await session.flush()
+        session.add(Event(task=task, type="agent.selected", payload={
+            "profile_id": 12, "profile": "implementation", "provider": "omlx",
+            "model": "qwen", "session_id": "attempt-1",
+        }))
+        await session.flush()
+        session.add(Event(task=task, type="agent.selected", payload={
+            "profile_id": 13, "profile": "coder-expert", "provider": "openrouter",
+            "model": "deepseek", "session_id": "attempt-2",
+        }))
+        await session.commit()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        response = await client.get("/api/tasks/AGT-2")
+        parent_response = await client.get("/api/tasks/AGT-1")
+    view = response.json()
+    assert view["agent_execution"]["profile"] == "coder-expert"
+    assert view["agent_execution"]["model"] == "deepseek"
+    assert view["agent_execution"]["recorded_at"]
+    assert view["agent_execution"]["task_id"] == "AGT-2"
+    assert [entry["profile"] for entry in view["agent_history"]] == ["implementation", "coder-expert"]
+    parent_view = parent_response.json()
+    assert parent_view["agent_execution"]["profile"] == "coder-expert"
+    assert parent_view["agent_execution"]["task_id"] == "AGT-2"
+    assert [entry["task_id"] for entry in parent_view["agent_history"]] == ["AGT-1", "AGT-2", "AGT-2"]
+
+
+@pytest.mark.asyncio
+async def test_task_recovers_captured_unpriced_usage_without_mutating_events(settings_app, monkeypatch):
+    app, factory, _ = settings_app
+    monkeypatch.setattr("carlo.api.model_pricing", lambda *args: (
+        {"input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 2.5}, "pi:openai",
+    ))
+    async with factory() as session:
+        provider = ModelProvider(name="GPT", slug="gpt", kind="openai-compatible", base_url="https://api.openai.com/v1")
+        project = Project(name="Recover", key="RCV", repository_path="/tmp/recover")
+        task = Task(id="RCV-1", project=project, sequence=1, title="Task", goal="Build")
+        session.add_all([provider, project, task])
+        await session.flush()
+        session.add(Event(task=task, type="model.usage", payload={
+            "usage_key": "response-1", "model_provider": "gpt", "model": "gpt-6.1-sol",
+            "recorded_at": "2026-11-15T10:00:00+00:00",
+            "profile": "implementation", "pricing": None, "cost_usd": None,
+            "input_tokens": 1000, "output_tokens": 1000, "cache_read_tokens": 10000,
+            "cache_write_tokens": 0,
+        }))
+        await session.commit()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        response = await client.get("/api/tasks/RCV-1")
+    cost = response.json()["model_cost"]
+    assert cost["cost_usd"] == "0.013"
+    assert cost["recovered_calls"] == 1
+    assert cost["unpriced_calls"] == 0
+    async with factory() as session:
+        event = await session.scalar(select(Event).where(Event.task_id == "RCV-1", Event.type == "model.usage"))
+        assert event.payload["cost_usd"] is None
+        assert event.payload["pricing"] is None
 
 
 class FakePackageManager:
@@ -575,7 +716,7 @@ async def test_provider_update_retains_or_replaces_secret(
 
 
 @pytest.mark.asyncio
-async def test_profiles_and_tasks_pin_concrete_models(
+async def test_only_agent_profiles_select_models(
     settings_app,
 ) -> None:
     app, factory, _ = settings_app
@@ -627,8 +768,9 @@ async def test_profiles_and_tasks_pin_concrete_models(
             "/api/tasks/MOD-1/model",
             json={"available_model_id": model_id},
         )
-        assert task_response.status_code == 200
-        assert task_response.json()["available_model_id"] == model_id
+        assert task_response.status_code in {404, 405}
+        task_response = await client.get("/api/tasks/MOD-1")
+        assert "available_model_id" not in task_response.json()
 
 
 @pytest.mark.asyncio

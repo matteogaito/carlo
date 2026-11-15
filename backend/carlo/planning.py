@@ -24,7 +24,6 @@ class PlanningRequest:
     session_id: str
     prompt_path: str | None = None
     handoff: str = ""
-    model_id: int | None = None
     instruction: str | None = None
     technical_plan: bool = False
     repository_path: str | None = None
@@ -126,7 +125,7 @@ class PlanMetadata(BaseModel):
     skills: list[str]
     packages: list[str] = Field(default_factory=list)
     implementation_phases: list[str] = Field(default_factory=list)
-    validation_commands: list[str]
+    validation_commands: list[str] = Field(description="Shell programs executed with bash -o pipefail -c in the project checkout. Quote paths and literal arguments.")
     browser_validation: bool
     build_required: bool
     run_required: bool
@@ -177,7 +176,7 @@ class PackageFile(BaseModel):
 class PackageVerification(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    commands: list[str] = Field(min_length=1)
+    commands: list[str] = Field(min_length=1, description="Shell programs executed with bash -o pipefail -c in the project checkout. Quote paths and literal arguments.")
     success: str = Field(min_length=1)
 
 
@@ -303,9 +302,8 @@ def planning_instruction(request: PlanningRequest, *, fresh_rework: bool = False
     guidance = (
         "This is technical planning for one approved child on its current checkout. Inspect the actual code, "
         "choose the files and concrete changes, then return one or more ordered technical work packages. "
-        "Before fixing the file scope, search every caller of any interface you will change. Include all affected "
-        "callers as editable files or specify a compatible implementation that requires no caller changes. "
-        "Reject your own package if the repository cannot compile using only its edit/create files. "
+        "Search every caller of any interface you will change and list the expected affected files. "
+        "The file list is guidance; later necessary changes outside it are warnings, not approval blockers. "
         "Split the approved child now when one package would be too large; these packages are internal execution slices, "
         "not child Tasks, and they must never require a later sub-split. "
         "Together the packages must preserve the approved objective, interfaces, constraints, and acceptance criteria. "

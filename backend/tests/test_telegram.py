@@ -8,12 +8,14 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from carlo.domain import TaskStage, TaskStatus
+from carlo.api import approve_plan_revision
 from carlo.models import (
     ActionRun,
     Base,
     Event,
     NotificationCursor,
     NotificationDelivery,
+    PlanRevision,
     Project,
     Task,
     User,
@@ -313,6 +315,55 @@ async def test_all_level_skips_internal_planning_activity(factory) -> None:
             )
         ).all()
         assert [delivery.status for delivery in deliveries] == ["skipped", "skipped"]
+
+
+@pytest.mark.asyncio
+async def test_plan_approval_sends_one_summary_for_54_created_tasks(factory) -> None:
+    transport = FakeTransport()
+    notifier = TelegramNotifier(factory, transport, "token", "123", "all")
+    await notifier.initialize_cursor()
+    async with factory() as session:
+        project = Project(name="Test", key="TST", repository_path="/tmp/repo", next_task_sequence=2)
+        parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Build", status=TaskStatus.NOT_READY, stage=TaskStage.AWAITING_APPROVAL)
+        plan = PlanRevision(task=parent, revision=1, brief_markdown="Brief", plan_markdown="Plan", metadata_json={
+            "implementation_tasks": [
+                {"id": f"feature-{position}", "title": f"Feature {position}", "position": position, "objective": "Implement feature", "done_when": ["Checks pass"]}
+                for position in range(54)
+            ],
+        })
+        session.add_all([project, parent, plan])
+        await session.flush()
+        children = await approve_plan_revision(session, parent, plan)
+        await session.commit()
+        child_id = children[0].id
+        assert len(children) == 54
+        # Half the queued approvals mimic events written before the upgrade.
+        approvals = (await session.scalars(select(Event).where(
+            Event.type == "plan.approved", Event.task_id != parent.id,
+        ))).all()
+        for event in approvals[::2]:
+            event.payload = {"revision": 1}
+        await session.commit()
+
+    while await notifier.deliver_next():
+        pass
+    assert len(transport.messages) == 1
+    assert "TST-1" in transport.messages[0][2]
+    assert "Plan approved, 54 tasks created" in transport.messages[0][2]
+    async with factory() as session:
+        deliveries = (await session.scalars(select(NotificationDelivery))).all()
+        assert sum(delivery.status == "sent" for delivery in deliveries) == 1
+        assert sum(delivery.status == "skipped" for delivery in deliveries) == 109
+
+    restarted = TelegramNotifier(factory, transport, "token", "123", "all")
+    assert await restarted.deliver_next() is False
+    await add_event(factory, "execution.started", task_id=child_id)
+    await add_event(factory, "task.created", payload={"source": "web"})
+    await add_event(factory, "plan.approved", task_id=child_id, payload={"revision": 2})
+    assert await restarted.deliver_next() is True
+    assert await restarted.deliver_next() is True
+    assert await restarted.deliver_next() is True
+    assert len(transport.messages) == 4
 
 
 @pytest.mark.asyncio

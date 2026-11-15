@@ -6,6 +6,13 @@ CARLO plans coding goals through Pi, waits for user approval, then executes one
 implementation globally until local validation passes or human input is needed.
 PostgreSQL owns lifecycle state; Git owns source changes and checkpoints.
 
+Pi owns repository exploration, code interpretation, planning, and implementation.
+CARLO supplies the goal, configured skills, approved contracts, file guidance,
+and model limits, then manages task state, execution, validation, and checkpoints.
+It does not parse source or resolve symbols to assemble code excerpts. Plans are
+organized around verifiable behavior; the implementation context is a capacity
+constraint, not a fixed number of source tokens per task.
+
 ## Current vertical slice
 
 - Git-backed projects and permanent IDs such as `CAR-1`;
@@ -66,9 +73,21 @@ and refresh its catalog. Under **Coding agents**, assign one concrete
 `provider — model` pair to `plan`, `implementation`, `discovery`, and the other
 profiles. There is no provider default; profiles without a concrete model
 remain unconfigured.
-Catalog models remain selectable when an OpenAI-compatible endpoint omits token
-metadata: CARLO falls back to a 65,536-token context and 16,384-token output.
-Per-model overrides are optional.
+Tasks have no model selector. Each execution uses the current configuration of
+its coding-agent profile; escalation switches to the complete expert profile.
+Task details show the agent and model actually selected, with recent changes.
+Parent details also identify the child being executed.
+Models need a reported context window or a context override before selection.
+When output metadata is missing, CARLO uses up to 16,384 output tokens, capped
+to fit smaller contexts. Per-model overrides take precedence.
+
+Task details show estimated model API costs for new recorded calls, including
+failed attempts, task planning and escalation. Parent totals include their
+children. Estimates use the installed Pi pricing catalog and retain the applied
+rates; missing prices remain unknown. Recorded calls with complete token counts
+can recover missing estimates from currently installed rates, with a visible
+recovery label. Hardware, electricity and unattached Discovery chats are
+excluded. Calls from before usage recording began are not reconstructed.
 
 CARLO encrypts provider keys in PostgreSQL using
 `CARLO_CREDENTIAL_ENCRYPTION_KEY`. Never rotate that key without first
@@ -111,9 +130,25 @@ fresh Pi context and starts from the previous child's validated checkpoint; the
 hidden parent completes only after all children complete. A context-limit error
 stops the affected child instead of retrying the same oversized prompt.
 
-New plans hand each child a bounded work package with exact files and verification.
-Implementation gets two local attempts before planner escalation; a correction
-stays automatic only when it preserves the approved scope. Session metrics are
+When parent execution starts, before the first child's technical plan, CARLO
+creates a `start task: TASK-ID` commit from the
+current checkout, including tracked edits and non-ignored new files. Its SHA
+is retained separately from validated checkpoints. Parent feature planning reads
+the current checkout; queued plans do not prepare branches ahead of execution.
+
+New plans hand each child a bounded work package with suggested files and verification.
+File-scope changes, declared deviations and schema-valid technical revisions
+produce warnings instead of approval blockers. The parent task detail collects
+them with their originating child and attempt or revision, independently of the
+recent activity limit. Validation still decides whether execution succeeds.
+Each validation command is limited to 30 minutes. A timeout terminates its
+process group and is recorded as a failed check for the normal retry flow.
+Validation logs are available through diagnostics while commands are running;
+stopping a task also cancels its active validation process group.
+After a timeout, the same command on unchanged files is skipped and reported
+back to Pi for a concrete correction. Whitespace or quoting changes do not
+count as a different command. Logs from earlier runs remain available.
+Session metrics are
 available in the task detail. For old-format subtasks, use
 `POST /api/tasks/{id}/regenerate-plan` and approve the new revision; completed
 siblings and earlier plan revisions remain untouched. Set
@@ -259,6 +294,10 @@ sends informational and blocking events; use `blocking` for intervention-only
 messages. Placeholder values disable Telegram cleanly. Delivery uses Telegram's
 official HTTPS `sendMessage` API, is deduplicated across restarts, and never
 blocks task execution.
+
+Approving a plan sends one summary with the number of tasks created. Automatic
+child creation and approval remain in the event history without separate
+Telegram messages; execution and failure notifications still follow the level.
 
 ## Runtime shape
 

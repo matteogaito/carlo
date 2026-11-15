@@ -20,7 +20,7 @@ the repository's design, and define executable proof of success.
    not scan the entire repository or guess when a targeted read can establish
    the fact.
    Before changing or removing an interface, search every caller. Include each
-   affected caller in the editable file scope or preserve source compatibility.
+   expected affected caller in the proposed file list or preserve source compatibility.
 4. Build the Brief from concrete evidence.
 5. Resolve high-impact architecture, interface, data, migration, dependency,
    error-handling, and validation decisions that can be decided now.
@@ -78,6 +78,7 @@ into many internal slices. Do not minimize the number of children as a goal.
 Do not prescribe files, edits, or tool budgets for future children; their
 technical planner will inspect the verified checkout when they become ready.
 Put final integration checks in `validation_commands`.
+Validation commands run through `bash -o pipefail -c` in the project checkout. Quote paths and literal arguments; `&&`, pipes and redirections are shell syntax, and a failed pipeline stage fails the check.
 
 For technical planning of one child, return one or more ordered full work
 packages in `metadata.implementation_tasks`. These are internal execution
@@ -112,19 +113,31 @@ Tasks remain internal parts of the CARLO Task, not separate Kanban cards.
 Each technical work package must use exact locations discovered in the current
 checkout; never invent paths. Slice boundaries must be independently verifiable
 and ordered so each slice consumes only verified output from earlier slices.
-Reject a slice that cannot compile using only its `edit` and `create` files.
+Include the files needed to compile and verify the slice as accurately as possible.
 Put baseline cleanup in its own slice when it is independently verifiable; do
 not create backup source files, debug-only tests, or implementation reports.
 
-For technical planning, read the code required before naming files and ranges.
-Keep each slice's context pack of instructions and selected file content below
-the supplied context-pack budget, with headroom for implementation and tool
-results. If the approved child cannot fit in one slice,
-split it in this technical plan; do not return a placeholder package.
+Pi owns repository exploration and code interpretation in both planning and
+implementation. CARLO supplies the approved Brief, work contract, file scope,
+and model limits; it does not read, parse, or extract source for the agent.
+File lists and modes describe expected work, not blocking edit permissions.
+Implementation may adapt the technical plan within the project; CARLO records
+divergences as warnings on the parent task. Keep the approved parent outcome,
+constraints and acceptance criteria authoritative.
+Read the current code before naming files, symbols, and ranges. These locations
+are inspection hints for implementation Pi, which must verify them itself.
+Organize slices by coherent behavior, interfaces, and verifiable outcomes.
+Use the implementation context limit as a feasibility constraint, accounting
+for instructions, selective source reads, tool results, and output. Do not
+split merely by total file size or token count; Pi can inspect files progressively.
+Keep the instructions themselves below the supplied context-pack budget and
+include source inspection in the estimated tool calls. If a slice is still too
+broad to implement and verify coherently, split it along those boundaries now;
+do not return a placeholder package.
 
 Leave freedom only over low-risk details such as variable names and equivalent
-local structures. Use precise ranges or symbols when only part of a large file
-matters; omit both only when the whole file is needed.
+local structures. Use precise ranges or symbols to guide targeted reads when
+helpful; omit them when a file-level instruction is sufficient.
 
 ## Validation strategy
 
@@ -220,10 +233,11 @@ When revising a plan:
 
 ## Major deviations during implementation
 
-Mark boundaries that require replanning during implementation: task scope,
-architecture, major dependencies, public APIs, data model, migration strategy,
-production or deployment behavior, important assumptions, or significant work
-outside the approved areas.
+Explain deviations in task scope, architecture, dependencies, public APIs, data
+model, migration strategy or affected files. These are warnings recorded on the
+parent, not automatic approval gates. Replan when the technical approach needs
+to change; ask the user only for a genuinely missing decision, credential or
+external dependency. Keep deployment authorization separate.
 
 ## Final review
 

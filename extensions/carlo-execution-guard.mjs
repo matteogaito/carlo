@@ -1,13 +1,21 @@
 import { createHash } from "node:crypto";
 
 export default function (pi, options = {}) {
-  const maxToolCalls = options.maxToolCalls ?? Number(process.env.CARLO_MAX_TOOL_CALLS || 0);
+  const maxToolCalls = options.maxToolCalls ?? Number(process.env.CARLO_MAX_TOOL_CALLS || Infinity);
   let calls = 0;
   pi.on("tool_call", (event, context) => {
     if (++calls > maxToolCalls) {
       process.stderr.write("CARLO_TOOL_BUDGET_EXCEEDED\n");
       context?.abort();
       return { block: true, reason: `Carlo tool-call budget exceeded (${maxToolCalls})` };
+    }
+    if (event.toolName === "bash") {
+      event.input.timeout = Math.min(event.input.timeout ?? 1800, 1800);
+      const runner = process.env.CARLO_COMMAND_RUNNER;
+      if (runner && event.input.timeout > 0) {
+        const quote = value => `'${String(value).replaceAll("'", "'\\''")}'`;
+        event.input.command = `python3 ${quote(runner)} --timeout ${event.input.timeout} --owner ${process.pid} -- /bin/bash -c ${quote(event.input.command)}`;
+      }
     }
     return undefined;
   });

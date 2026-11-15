@@ -28,7 +28,7 @@ from fastapi import (
     status,
 )
 from pydantic import BaseModel, Field, ValidationError, field_validator
-from sqlalchemy import delete, func, or_, select, text
+from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from starlette.responses import FileResponse
@@ -37,6 +37,8 @@ from starlette.staticfiles import StaticFiles
 from .auth import InvalidCredentials, LoginThrottled, login, resolve_session, revoke_session
 from .actions import ActionConfigError, load_catalog, preflight
 from .config import Settings
+from .agent_activity import record_agent_selection
+from .model_usage import model_pricing, record_model_usage, recover_model_usage, summarize_model_usage
 from .model_providers import (
     CredentialCipher,
     ModelProviderError,
@@ -225,10 +227,6 @@ class PiPackageUpdate(BaseModel):
     is_default: bool | None = None
 
 
-class TaskModelUpdate(BaseModel):
-    available_model_id: int | None = None
-
-
 class LoginPayload(BaseModel):
     username: str = Field(min_length=1, max_length=80)
     password: str = Field(min_length=1, max_length=1024)
@@ -373,7 +371,6 @@ async def _materialize_plan_subtasks(
             status=TaskStatus.READY,
             stage=TaskStage.QUEUED,
             approved_plan_revision=1,
-            available_model_id=task.available_model_id,
             parent=task,
             subtask_position=position,
         )
@@ -397,7 +394,7 @@ async def _materialize_plan_subtasks(
                     approved_at=plan.approved_at,
                 ),
                 Event(task=child, type="task.created", payload={"source": "plan"}),
-                Event(task=child, type="plan.approved", payload={"revision": 1}),
+                Event(task=child, type="plan.approved", payload={"revision": 1, "source": "plan"}),
             ]
         )
         children.append(child)
@@ -432,6 +429,7 @@ async def approve_plan_revision(
     plan.approved_at = datetime.now(UTC)
     children: list[Task] = []
     old_children: list[Task] = []
+    tasks_created = 0
     if task.parent_task_id is None and items:
         if existing and not is_replan:
             children = list(existing)
@@ -441,7 +439,10 @@ async def approve_plan_revision(
                 for child in old_children:
                     child.superseded_at = plan.approved_at
             children = await _materialize_plan_subtasks(session, task, plan, items)
-    session.add(Event(task=task, type="plan.approved", payload={"revision": plan.revision}))
+            tasks_created = len(children)
+    session.add(Event(task=task, type="plan.approved", payload={
+        "revision": plan.revision, "tasks_created": tasks_created,
+    }))
     if old_children:
         session.add(Event(task=task, type="subtasks.replanned", payload={
             "revision": plan.revision,
@@ -1604,13 +1605,7 @@ def create_app(
                 AvailableModel.model_provider_id == provider_id
             )
         )
-        task_reference = await session.scalar(
-            select(func.count())
-            .select_from(Task)
-            .join(AvailableModel, Task.available_model_id == AvailableModel.id)
-            .where(AvailableModel.model_provider_id == provider_id)
-        )
-        if profile_reference or task_reference:
+        if profile_reference:
             raise HTTPException(409, "model provider is still referenced")
         await session.delete(provider)
         session.add(
@@ -1761,29 +1756,6 @@ def create_app(
             )
         except TaskCreationError as error:
             raise HTTPException(error.status_code, error.detail) from error
-        return await _task_view(session, task)
-
-    @api.patch("/tasks/{task_id}/model")
-    async def update_task_model(
-        task_id: str,
-        payload: TaskModelUpdate,
-        session: AsyncSession = Depends(get_session),
-    ) -> dict[str, Any]:
-        task = await _task_or_404(session, task_id)
-        if task.status in {TaskStatus.IN_PROGRESS, TaskStatus.TEST, TaskStatus.DONE}:
-            raise HTTPException(409, "model cannot change after execution starts")
-        if payload.available_model_id is not None:
-            await _selectable_model(session, payload.available_model_id)
-        task.available_model_id = payload.available_model_id
-        task.version += 1
-        session.add(
-            Event(
-                task=task,
-                type="task.model_updated",
-                payload={"available_model_id": payload.available_model_id},
-            )
-        )
-        await session.commit()
         return await _task_view(session, task)
 
     @api.post("/discoveries", status_code=status.HTTP_201_CREATED)
@@ -2130,6 +2102,10 @@ def create_app(
                 )
                 session.add_all([revision, Event(task=task, type="planning.completed", payload={"revision": 1})])
                 await approve_plan_revision(session, task, revision)
+                await session.execute(update(Event).where(
+                    Event.discovery_id == discovery.id, Event.type == "model.usage",
+                    Event.task_id.is_(None), Event.payload["proposal_id"].astext == proposal_id,
+                ).values(task_id=task.id))
                 proposal["created_task_id"] = task.id
                 created.append(task)
             for proposal_id in ordered:
@@ -2256,6 +2232,9 @@ def create_app(
             children = await _materialize_plan_subtasks(
                 session, target, plan, approved_plan.metadata.model_dump()["implementation_tasks"]
             )
+            session.add(Event(task=target, type="plan.approved", payload={
+                "revision": revision, "tasks_created": len(children),
+            }))
         session.add(Event(
             task=target,
             type="task.fix_applied",
@@ -2445,11 +2424,8 @@ def create_app(
                 session,
                 profile,
                 credential_cipher,
-                task_model_id=task.available_model_id,
             )
-            implementation_target = await implementation_planning_target(
-                session, task.available_model_id,
-            )
+            implementation_target = await implementation_planning_target(session)
         except ModelProviderError as error:
             raise HTTPException(409, str(error)) from error
         session_id = task.planning_session_id or f"{task.id}-plan"
@@ -2459,6 +2435,12 @@ def create_app(
 
         async def publish(provider_event: dict[str, Any]) -> None:
             nonlocal drafting_announced
+            if provider_event.get("type") == "model.usage":
+                await record_model_usage(session, task.id, provider_event["payload"])
+                return
+            if provider_event.get("type") == "agent.selected":
+                await record_agent_selection(session, task.id, provider_event["payload"])
+                return
             activity = _planning_activity(provider_event)
             if activity is None or (activity[0] == "planning.drafting" and drafting_announced):
                 return
@@ -2475,7 +2457,7 @@ def create_app(
             output = await planner.plan(
                 PlanningRequest(
                     task.project, task.title, task.goal, session_id,
-                    prompt_path=task.prompt_path, model_id=task.available_model_id,
+                    prompt_path=task.prompt_path,
                     instruction=instruction, technical_plan=task.parent_task_id is not None,
                     implementation_target=implementation_target,
                 ),
@@ -3582,7 +3564,6 @@ async def _task_view(
         "branch_name": task.branch_name,
         "worktree_path": task.worktree_path,
         "checkpoint_sha": task.checkpoint_sha,
-        "available_model_id": task.available_model_id,
         "planning_question": task.planning_question,
         "parent_task_id": task.parent_task_id,
         "parent_title": parent_title,
@@ -3624,6 +3605,41 @@ async def _task_view(
         )
     ).all()
     view["execution_summary"] = summarize_sessions([event.payload for event in metric_events])
+    usage_records = (await session.scalars(select(Event.payload).where(
+        Event.task_id.in_(measured_ids), Event.type == "model.usage",
+    ).order_by(Event.sequence))).all()
+    unpriced = {
+        (record.get("model_provider"), record.get("model"))
+        for record in usage_records
+        if record.get("cost_usd") is None and record.get("pricing") is None
+    }
+    providers = (await session.scalars(select(ModelProvider).where(
+        ModelProvider.slug.in_({provider for provider, _ in unpriced if provider}),
+    ))).all() if unpriced else []
+    by_slug = {provider.slug: provider for provider in providers}
+    rates = {
+        (provider, model): model_pricing(by_slug[provider].base_url, model, provider)
+        for provider, model in unpriced
+        if provider in by_slug and isinstance(model, str)
+    }
+    view["model_cost"] = summarize_model_usage(recover_model_usage(list(usage_records), rates))
+    agent_events = (await session.scalars(select(Event).where(
+        Event.task_id.in_(measured_ids), Event.type == "agent.selected",
+    ).order_by(Event.sequence.desc()).limit(20))).all()
+    view["agent_history"] = [
+        {**event.payload, "task_id": event.task_id, "recorded_at": event.created_at.isoformat()}
+        for event in reversed(agent_events)
+    ]
+    view["agent_execution"] = view["agent_history"][-1] if agent_events else None
+    warning_events = (await session.scalars(select(Event).where(
+        Event.task_id == task.id,
+        Event.type.in_(("subtask.scope_warning", "execution.scope_warning")),
+    ).order_by(Event.sequence.desc()))).all()
+    view["scope_warnings"] = [_event_view(event) for event in warning_events]
+    start = await session.scalar(select(Event).where(
+        Event.task_id == task.id, Event.type == "git.task_started",
+    ).order_by(Event.sequence.desc()).limit(1))
+    view["start_checkpoint_sha"] = start.payload["checkpoint"] if start else None
     skill_events = (
         await session.scalars(
             select(Event)

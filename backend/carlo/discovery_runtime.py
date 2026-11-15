@@ -20,6 +20,8 @@ from .model_providers import (
 from .provider import AgentProfile, CodingAgentProvider, ConversationEvent, ConversationSession
 from .api import _queue_fix_proposal_fix_request, validate_fix_proposal, validate_task_proposal
 from .planning import Planner, PlanningQuestion, PlanningRequest, proposal_source
+from .model_usage import record_discovery_usage
+from .agent_activity import record_agent_selection
 
 EVENT_IDLE_TIMEOUT_SECONDS = 180
 MAX_TRANSIENT_RETRIES = 2
@@ -38,6 +40,7 @@ class _LiveSession:
     session: ConversationSession
     busy: bool = False
     used_at: float = 0
+    profile: AgentProfile | None = None
 
 
 class DiscoveryRuntime:
@@ -134,16 +137,12 @@ class DiscoveryRuntime:
                 if is_rework
                 else _memory_markdown(discovery)
             )
-            pinned_model_id = discovery.state.get("model_runtime", {}).get(
-                "available_model_id"
-            )
             try:
                 provider_profile = (
                     await resolve_agent_profile(
                         session,
                         profile,
                         self.credential_cipher,
-                        task_model_id=pinned_model_id,
                         default_tools=(
                             "read",
                             "bash",
@@ -168,7 +167,7 @@ class DiscoveryRuntime:
                 await self._fail(turn_id, discovery_id, str(error))
                 return
             runtime_evidence = model_runtime_evidence(provider_profile)
-            if runtime_evidence and not pinned_model_id:
+            if runtime_evidence:
                 discovery.state = {
                     **discovery.state,
                     "model_runtime": runtime_evidence,
@@ -211,6 +210,16 @@ class DiscoveryRuntime:
             prompt = f"{memory}\n\n# User message\n{message}"
             events = live.session.prompt(prompt)
             async for event in _events_with_idle_timeout(events):
+                if event.type == "agent.selected":
+                    async with self.session_factory() as session:
+                        discovery = await session.get(Discovery, discovery_id)
+                        if discovery and discovery.task_id:
+                            await record_agent_selection(session, discovery.task_id, event.payload, discovery_id)
+                    continue
+                if event.type == "model.usage":
+                    async with self.session_factory() as session:
+                        await record_discovery_usage(session, discovery_id, event.payload)
+                    continue
                 if await self._should_stop(turn_id, discovery_id):
                     await live.session.abort()
                     await self._interrupt(turn_id, discovery_id)
@@ -296,11 +305,15 @@ class DiscoveryRuntime:
         while True:
             async with self._pool_lock:
                 existing = self._sessions.get(discovery_id)
-                if existing is not None:
+                if existing is not None and existing.profile != profile and not existing.busy:
+                    await existing.session.close()
+                    del self._sessions[discovery_id]
+                    existing = None
+                if existing is not None and not existing.busy:
                     existing.busy = True
                     return existing
                 project_entries = [(key, value) for key, value in self._sessions.items() if value.project_id == project_id]
-                if len(project_entries) < self.max_sessions_per_project:
+                if existing is None and len(project_entries) < self.max_sessions_per_project:
                     session = await self.provider.open_conversation(
                         profile,
                         cwd,
@@ -313,7 +326,7 @@ class DiscoveryRuntime:
                         },
                         sandbox_read_paths=(attachment_folder,),
                     )
-                    entry = _LiveSession(project_id, session, True, monotonic())
+                    entry = _LiveSession(project_id, session, True, monotonic(), profile)
                     self._sessions[discovery_id] = entry
                     return entry
                 idle = [(key, value) for key, value in project_entries if not value.busy]
@@ -428,7 +441,6 @@ class DiscoveryRuntime:
                 try:
                     profile = await resolve_agent_profile(
                         session, profile_record, self.credential_cipher,
-                        task_model_id=discovery.state.get("model_runtime", {}).get("available_model_id"),
                         workflow_skill="carlo-planning",
                     ) if profile_record else AgentProfile("plan", None, None, ("read", "bash", "grep", "find", "ls"), ("carlo-planning",))
                     handoff = json.dumps({
@@ -441,13 +453,19 @@ class DiscoveryRuntime:
                         "depends_on": candidate.get("depends_on", []),
                     }, ensure_ascii=False)
                     implementation_target = await implementation_planning_target(session)
+
+                    async def publish_usage(event):
+                        if event.get("type") == "model.usage":
+                            async with self.session_factory() as usage_session:
+                                await record_discovery_usage(usage_session, discovery_id, event["payload"], str(candidate["id"]))
+
                     result = await Planner(self.provider, profile).plan(PlanningRequest(
                         discovery.project, str(candidate.get("title", "")),
                         str(candidate.get("megaprompt", "")),
                         f"discovery-{discovery_id}-{candidate['id']}-{source[:12]}-plan",
                         handoff=handoff,
                         implementation_target=implementation_target,
-                    ))
+                    ), on_event=publish_usage)
                     error = result.text if isinstance(result, PlanningQuestion) else None
                 except Exception as exc:
                     result = None

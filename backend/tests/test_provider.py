@@ -2,7 +2,9 @@ import asyncio
 import json
 import logging
 import os
+from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -11,6 +13,7 @@ from carlo.pi_runtime import PiRuntimeSnapshotBuilder
 from carlo.provider import (
     AgentProfile,
     ContextLimitError,
+    OutputLimitError,
     PiProvider,
     ProviderError,
     ResolvedModel,
@@ -39,6 +42,81 @@ def _resolved_model() -> ResolvedModel:
     )
 
 
+@pytest.mark.asyncio
+async def test_rpc_conversation_exposes_model_usage_for_task_rework_costs(tmp_path: Path) -> None:
+    executable = tmp_path / 'fake-pi'
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport json, sys\n"
+        "for line in sys.stdin:\n"
+        " c = json.loads(line)\n"
+        " print(json.dumps({'type': 'response', 'id': c['id'], 'command': c['type'], 'success': True}), flush=True)\n"
+        " if c['type'] == 'prompt':\n"
+        "  print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'responseId': 'rpc-response-1', 'usage': {'input': 500, 'output': 500, 'cacheRead': 10000, 'cost': {'total': 0.007}}, 'content': [], 'stopReason': 'stop'}}), flush=True)\n"
+        "  print(json.dumps({'type': 'agent_end'}), flush=True)\n"
+    )
+    executable.chmod(0o755)
+    profile = AgentProfile('escalation', None, None, (), (), replace(_resolved_model(), pricing={'input': 2, 'output': 10, 'cacheRead': 0.1, 'cacheWrite': 2.5}, pricing_source='pi:openai'))
+    provider = PiProvider(str(executable), tmp_path / 'sessions')
+    session = await provider.open_conversation(profile, str(tmp_path), 'discovery-cost-1')
+    try:
+        events = [event async for event in session.prompt('Diagnose')]
+        usage = [event for event in events if event.type == 'model.usage']
+        assert events[0].type == "agent.selected"
+        assert events[0].payload["profile"] == "escalation"
+        assert events[0].payload["model"] == "qwen"
+        assert "api_key" not in events[0].payload
+        assert len(usage) == 1
+        assert usage[0].payload['cost_usd'] == '0.007'
+        assert usage[0].payload['profile'] == 'escalation'
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_model_usage_is_emitted_once_and_survives_a_later_failure(tmp_path: Path) -> None:
+    executable = tmp_path / "fake-pi"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport json\n"
+        "m = {'role': 'assistant', 'responseId': 'response-1', 'timestamp': 123, 'usage': {'input': 1000, 'output': 1000, 'cacheRead': 10000, 'cacheWrite': 0, 'cost': {'total': 0.013}}, 'content': [{'type': 'text', 'text': 'Work'}], 'stopReason': 'toolUse'}\n"
+        "for kind in ('message_update', 'message_end', 'turn_end'): print(json.dumps({'type': kind, 'message': m}))\n"
+        "print(json.dumps({'type': 'tool_execution_start', 'toolName': 'bash'}))\n"
+    )
+    executable.chmod(0o755)
+    model = SimpleNamespace(**{
+        **asdict(_resolved_model()),
+        'pricing': {'input': 2, 'output': 10, 'cacheRead': 0.1, 'cacheWrite': 2.5},
+        'pricing_source': 'pi:openai',
+    })
+    profile = AgentProfile('implementation', None, None, (), (), model)
+    captured = []
+
+    async def capture(event):
+        if event['type'] == 'model.usage':
+            captured.append(event['payload'])
+        if event['type'] == 'tool_execution_start':
+            raise ProviderError('Interrupted after model response')
+
+    provider = PiProvider(str(executable), tmp_path / 'sessions')
+    with pytest.raises(ProviderError, match='Interrupted'):
+        await provider.run(profile, 'Work', str(tmp_path), 'TST-1-implementation-1', capture)
+    assert len(captured) == 1
+    assert captured[0]['cost_usd'] == '0.013'
+    assert captured[0]['input_tokens'] == 1000
+    assert captured[0]['cache_read_tokens'] == 10000
+    assert captured[0]['profile'] == 'implementation'
+    assert captured[0]['response_id'] == 'response-1'
+    assert captured[0]['pricing_source'] == 'pi:openai'
+
+
+def test_runtime_uses_verified_model_pricing_instead_of_synthetic_zero(tmp_path: Path) -> None:
+    pricing = {'input': 2, 'output': 10, 'cacheRead': 0.1, 'cacheWrite': 2.5,
+               'tiers': [{'inputTokensAbove': 272000, 'input': 4, 'output': 15, 'cacheRead': 0.2, 'cacheWrite': 5}]}
+    model = SimpleNamespace(**{**asdict(_resolved_model()), 'pricing': pricing, 'pricing_source': 'pi:openai'})
+    snapshot = PiRuntimeSnapshotBuilder(tmp_path / 'runtime').materialize('TST-pricing', model)
+    config = json.loads((snapshot.agent_dir / 'models.json').read_text())
+    assert config['providers']['omlx']['models'][0]['cost'] == pricing
+
+
 def _context_retry_provider(tmp_path: Path, *, always_fail: bool = False) -> tuple[PiProvider, Path]:
     executable = tmp_path / "fake-pi"
     calls = tmp_path / "calls.jsonl"
@@ -57,6 +135,30 @@ def _context_retry_provider(tmp_path: Path, *, always_fail: bool = False) -> tup
     )
     executable.chmod(0o755)
     return PiProvider(str(executable), tmp_path / "sessions"), calls
+
+
+@pytest.mark.asyncio
+async def test_pi_provider_collects_command_watchdog_events_without_exposing_other_sessions(tmp_path, monkeypatch):
+    executable = tmp_path / "fake-pi"
+    events = tmp_path / "command-events.jsonl"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport json, os\n"
+        "from pathlib import Path\n"
+        "data = {'pid': 123, 'owner_pid': os.getpid(), 'timeout_seconds': 30, 'command': 'test command'}\n"
+        "Path(os.environ['CARLO_COMMAND_WATCHDOG_EVENTS']).write_text(''.join(json.dumps({**data, 'kind': kind})+'\\n' for kind in ('started','timed_out')))\n"
+        "print(json.dumps({'type': 'final', 'output': 'done'}))\n"
+    )
+    executable.chmod(0o755)
+    provider = PiProvider(str(executable), tmp_path / "sessions")
+    monkeypatch.setattr(provider, "_runtime", lambda *args, **kwargs: (None, {"CARLO_COMMAND_WATCHDOG_EVENTS": str(events)}, ()))
+    seen = []
+
+    async def collect(event):
+        seen.append(event)
+
+    result = await provider.run(AgentProfile("implementation", None, None, (), ()), "Work", str(tmp_path), "CAR-commands", on_event=collect)
+    assert result.output == "done"
+    assert [event["kind"] for event in seen if event["type"] == "command_watchdog"] == ["started", "timed_out"]
 
 
 @pytest.mark.asyncio
@@ -208,6 +310,79 @@ async def test_pi_provider_retries_context_compaction_only_once(tmp_path: Path) 
     assert len(calls_path.read_text().splitlines()) == 2
 
 
+def _output_limit_provider(
+    tmp_path: Path, *, always_truncate: bool = False, empty_output: bool = False,
+) -> tuple[PiProvider, Path]:
+    executable = tmp_path / "fake-pi"
+    calls = tmp_path / "calls.jsonl"
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        f"calls = pathlib.Path({str(calls)!r})\n"
+        "with calls.open('a') as stream: stream.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+        "attempt = len(calls.read_text().splitlines())\n"
+        "catalog = pathlib.Path('catalog.txt')\n"
+        "if attempt == 1:\n"
+        " catalog.write_text('partial work')\n"
+        " print(json.dumps({'type': 'tool_execution_start', 'toolName': 'write'}))\n"
+        " print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'toolUse', 'content': [{'type': 'text', 'text': 'Starting work'}]}}))\n"
+        f"if attempt == 1 or {always_truncate!r}:\n"
+        f" content = [] if {empty_output!r} else [{{'type': 'text', 'text': 'I will create the catalog now'}}]\n"
+        " print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'length', 'content': content, 'usage': {'output': 16384}}}))\n"
+        "else:\n"
+        " assert catalog.read_text() == 'partial work'\n"
+        " catalog.write_text('completed work')\n"
+        " print(json.dumps({'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop', 'content': [{'type': 'text', 'text': 'Implemented and checked'}]}, 'remainingBudget': os.environ.get('CARLO_MAX_TOOL_CALLS')}))\n"
+        "print(json.dumps({'type': 'agent_end'}))\n"
+    )
+    executable.chmod(0o755)
+    return PiProvider(str(executable), tmp_path / "sessions"), calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("empty_output", [False, True])
+async def test_output_limit_continues_saved_work_before_returning_success(
+    tmp_path: Path, empty_output: bool,
+) -> None:
+    provider, calls_path = _output_limit_provider(tmp_path, empty_output=empty_output)
+    seen = []
+
+    async def collect(event):
+        seen.append(event)
+
+    result = await provider.run(
+        AgentProfile("implementation", None, None, (), ()),
+        "Create and verify the catalog", str(tmp_path), "CAR-output-limit", collect,
+        max_tool_calls=3,
+    )
+
+    assert result.output == "Implemented and checked"
+    assert (tmp_path / "catalog.txt").read_text() == "completed work"
+    calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+    assert len(calls) == 2
+    assert all(call[call.index("--session-id") + 1] == "CAR-output-limit" for call in calls)
+    assert calls[1][-1] != calls[0][-1]
+    assert result.events[-2]["remainingBudget"] == "2"
+    assert sum(event["type"] == "tool_execution_start" for event in result.events) == 1
+    assert any(event["type"] == "output_limit_retry" for event in seen)
+
+
+@pytest.mark.asyncio
+async def test_repeated_output_limit_raises_instead_of_returning_partial_success(
+    tmp_path: Path,
+) -> None:
+    provider, calls_path = _output_limit_provider(tmp_path, always_truncate=True)
+
+    with pytest.raises(OutputLimitError, match="output token limit"):
+        await provider.run(
+            AgentProfile("implementation", None, None, (), ()),
+            "Create and verify the catalog", str(tmp_path), "CAR-output-limit",
+        )
+
+    assert len(calls_path.read_text().splitlines()) == 2
+    assert (tmp_path / "catalog.txt").read_text() == "partial work"
+
+
 @pytest.mark.asyncio
 async def test_pi_provider_resolves_project_boundary_in_successful_launch(
     tmp_path: Path,
@@ -257,8 +432,8 @@ async def test_pi_provider_resolves_project_boundary_in_successful_launch(
     )
 
     assert json.loads(result.output)["plan_markdown"] == "P"
-    assert seen == ["agent_start", "tool_execution_start", "final"]
-    assert [event["type"] for event in result.events] == seen
+    assert seen == ["agent.selected", "agent_start", "tool_execution_start", "final"]
+    assert [event["type"] for event in result.events] == seen[1:]
     assert subprocess_cwds == [str(project.resolve())]
     argv = result.events[-1]["argv"]
     assert argv == [
@@ -266,6 +441,7 @@ async def test_pi_provider_resolves_project_boundary_in_successful_launch(
         "--session-dir", str(sessions), "--model", "openai/gpt-5",
         "--thinking", "high", "--tools", "read",
         "--skill", str(skill_root / "carlo-planning"),
+        "--extension", str(Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs"),
         "Inspect the repo",
     ]
 
@@ -760,6 +936,7 @@ async def test_pi_provider_streams_a_persisted_rpc_conversation(tmp_path: Path) 
         event async for event in session.prompt("Inspect auth", images=(image,))
     ]
     assert [event.type for event in events] == [
+        "agent.selected",
         "agent_start",
         "message_update",
         "message_update",
@@ -828,7 +1005,7 @@ async def test_pi_rpc_accepts_resized_image_events_up_to_eight_mebibytes(
         )
     ]
 
-    assert [event.type for event in events] == ["message_start", "agent_end"]
+    assert [event.type for event in events] == ["agent.selected", "message_start", "agent_end"]
     await session.close()
 
 
