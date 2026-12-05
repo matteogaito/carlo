@@ -1,3 +1,4 @@
+import { t, tr, useLocale } from './i18n'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import Markdown from 'react-markdown'
 import type { Api, Project } from './api'
@@ -31,13 +32,14 @@ function symbolLine(lines: string[], symbol: string): number {
 }
 
 export function ProjectView({ api, projects }: { api: Api; projects: Project[] }) {
+  useLocale()
   const [projectId, setProjectId] = useState('')
   return <section className="project-view">
-    <header className="project-toolbar"><label>Project <select value={projectId} onChange={event => setProjectId(event.target.value)}>
-      <option value="">Select a project</option>
+    <header className="project-toolbar"><label>{tr("project.project", { value: <select value={projectId} onChange={event => setProjectId(event.target.value)}>
+      <option value="">{t("project.select_a_project")}</option>
       {projects.map(project => <option key={project.id} value={project.id}>{project.key} · {project.name}</option>)}
-    </select></label><span>Read only · Local working copy</span></header>
-    {projectId ? <ProjectReader key={projectId} api={api} projectId={Number(projectId)} /> : <p className="empty">{projects.length ? 'Select a project to browse its files.' : 'No projects available.'}</p>}
+    </select> })}</label><span>{t("project.read_only_local_working_copy")}</span></header>
+    {projectId ? <ProjectReader key={projectId} api={api} projectId={Number(projectId)} /> : <p className="empty">{projects.length ? t("project.select_a_project_to_browse_its_files") : t("project.no_projects_available")}</p>}
   </section>
 }
 
@@ -59,7 +61,7 @@ function ProjectReader({ api, projectId }: { api: Api; projectId: number }) {
     void api.listProjectFiles(projectId).then(next => {
       if (!cancelled) setFiles(next)
     }).catch(cause => {
-      if (!cancelled) { setFiles([]); setTreeError(cause instanceof Error ? cause.message : 'Could not list files') }
+      if (!cancelled) { setFiles([]); setTreeError(cause instanceof Error ? cause.message : t("project.could_not_list_files")) }
     }).finally(() => { if (!cancelled) setTreeLoading(false) })
     return () => { cancelled = true }
   }, [api, projectId, revision])
@@ -71,7 +73,7 @@ function ProjectReader({ api, projectId }: { api: Api; projectId: number }) {
     if (target) void api.getProjectFile(projectId, target.path).then(next => {
       if (!cancelled) setDocument(next)
     }).catch(cause => {
-      if (!cancelled) setFileError(cause instanceof Error ? cause.message : 'Could not read file')
+      if (!cancelled) setFileError(cause instanceof Error ? cause.message : t("project.could_not_read_file"))
     })
     return () => { cancelled = true }
   }, [api, projectId, target, revision])
@@ -109,17 +111,17 @@ function ProjectReader({ api, projectId }: { api: Api; projectId: number }) {
   }
 
   return <div className="project-workspace">
-    <aside className="project-files" aria-label="Project files"><header><strong>Files</strong><button onClick={() => setRevision(value => value + 1)}>Refresh</button></header>
-      <p className="project-exclusions">Hidden and Git-ignored files excluded.</p>
-      {treeLoading ? <p role="status">Loading files…</p> : treeError ? <p role="alert">{treeError}</p> : files.length ? <FileTree files={files} selected={target?.path} onOpen={path => navigate({ path })} /> : <p>No visible files.</p>}
+    <aside className="project-files" aria-label={t("project.project_files")}><header><strong>{t("app.files")}</strong><button onClick={() => setRevision(value => value + 1)}>{t("settings.refresh")}</button></header>
+      <p className="project-exclusions">{t("project.hidden_and_git_ignored_files_excluded")}</p>
+      {treeLoading ? <p role="status">{t("project.loading_files")}</p> : treeError ? <p role="alert">{treeError}</p> : files.length ? <FileTree files={files} selected={target?.path} onOpen={path => navigate({ path })} /> : <p>{t("project.no_visible_files")}</p>}
     </aside>
-    <article className="project-document" ref={article} aria-label="File preview">
-      <header className="project-document-header"><button disabled={history.length < 2} onClick={() => setHistory(previous => previous.slice(0, -1))}>Back</button><code>{target?.path || 'No file selected'}</code></header>
-      {fileError ? <p role="alert">{fileError}</p> : !target ? <p className="empty">Select a file to read.</p> : !document ? <p role="status">Loading file…</p> : <>
-        {target.symbol && !selectedLine && <p role="status">Symbol “{target.symbol}” could not be located in this file.</p>}
+    <article className="project-document" ref={article} aria-label={t("project.file_preview")}>
+      <header className="project-document-header"><button disabled={history.length < 2} onClick={() => setHistory(previous => previous.slice(0, -1))}>{t("project.back")}</button><code>{target?.path || t("project.no_file_selected")}</code></header>
+      {fileError ? <p role="alert">{fileError}</p> : !target ? <p className="empty">{t("project.select_a_file_to_read")}</p> : !document ? <p role="status">{t("project.loading_file")}</p> : <>
+        {target.symbol && !selectedLine && <p role="status">{tr("project.symbol_could_not_be_located_in_this_file", { symbol: target.symbol })}</p>}
         {/\.(md|markdown|mdown)$/i.test(document.path) ? <div className="project-markdown"><Markdown components={{
           a: ({ href, children }) => link(href, children),
-          img: ({ alt }) => <span className="project-image-placeholder">{alt ? `[Image: ${alt}]` : '[Image]'}</span>,
+          img: ({ alt }) => <span className="project-image-placeholder">{alt ? t("project.image", { alt: alt }) : t("project.image_2")}</span>,
           pre: ({ children }) => <div className="project-code-block">{children}</div>,
           code: ({ className, children }) => {
             const source = String(children).replace(/\n$/, '')

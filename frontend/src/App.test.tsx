@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -25,6 +25,7 @@ import {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.useRealTimers()
   window.history.replaceState({}, '', '/')
 })
 
@@ -51,6 +52,33 @@ it('shows new model cost coverage and refreshes parent totals after child respon
   await waitFor(() => expect(within(costs).getByRole('status', { name: 'Model cost total' }).textContent).toContain('$0.3000'))
   expect(within(costs).getByText(/1 call.*unknown cost/)).toBeTruthy()
   expect(within(costs).getByText('Includes this task and its subtasks.')).toBeTruthy()
+})
+
+it('shows reconciled parent-only and per-subtask costs including subscription and missing history', async () => {
+  window.history.replaceState({}, '', '/?task=CAR-1')
+  const rows = [
+    { task_id: 'CAR-1', title: 'Parent planning', is_parent: true, superseded: false, calls: 1, cost_usd: '0.01', priced_calls: 1, unpriced_calls: 0, subscription_calls: 0 },
+    { task_id: 'CAR-2', title: 'Implementation', is_parent: false, superseded: false, calls: 2, cost_usd: '0.02', priced_calls: 1, unpriced_calls: 1, subscription_calls: 0 },
+    { task_id: 'CAR-3', title: 'Old work', is_parent: false, superseded: true, calls: 1, cost_usd: '0.03', priced_calls: 1, unpriced_calls: 0, subscription_calls: 0 },
+    { task_id: 'CAR-4', title: 'Pro work', is_parent: false, superseded: false, calls: 1, cost_usd: null, priced_calls: 0, unpriced_calls: 0, subscription_calls: 1 },
+    { task_id: 'CAR-5', title: 'Not started', is_parent: false, superseded: false, calls: 0, cost_usd: null, priced_calls: 0, unpriced_calls: 0, subscription_calls: 0 },
+  ]
+  const parent: Task = { ...task, subtask_count: 4, model_cost: {
+    calls: 5, cost_usd: '0.06', priced_calls: 3, unpriced_calls: 1, subscription_calls: 1,
+    currency: 'USD', started_at: null, input_tokens: 100, output_tokens: 10, cache_read_tokens: 0, cache_write_tokens: 0,
+    by_model: [], by_task: rows,
+  } }
+  render(<App api={{ ...api, getTask: async () => parent }} />)
+  const table = await screen.findByRole('region', { name: 'Cost by task' })
+  expect(within(table).getByText('Parent’s own work')).toBeTruthy()
+  expect(within(table).getByText('Replaced by a replan · cost retained')).toBeTruthy()
+  const partial = within(table).getByRole('row', { name: /CAR-2/ })
+  expect(partial.textContent).toContain('$0.0200 + unknown')
+  const subscription = within(table).getByRole('row', { name: /CAR-4/ })
+  expect(subscription.textContent).toContain('Included in subscription')
+  const empty = within(table).getByRole('row', { name: /CAR-5/ })
+  expect(empty.textContent).toContain('Not recorded')
+  expect(within(table).queryByText('$0.0000')).toBeNull()
 })
 
 const task: Task = {
@@ -105,6 +133,7 @@ const api: Api = {
   reworkChat: async () => { throw new Error('unused') },
   applyDiscoveryFix: async () => { throw new Error('unused') },
   getTask: async () => task,
+  getValidationLog: async () => ({ content: 'Full validation output', tail_bytes: 64000 }),
   deleteTask: async () => undefined,
   createProject: async () => { throw new Error('unused') },
   createTask: async () => { throw new Error('unused') },
@@ -133,6 +162,10 @@ const api: Api = {
   trustRunner: async () => { throw new Error('unused') },
   testRunner: async () => { throw new Error('unused') },
   listModelProviders: async () => [],
+  startChatGPTLogin: async () => { throw new Error('not mocked') },
+  getChatGPTLogin: async () => { throw new Error('not mocked') },
+  cancelChatGPTLogin: async () => {},
+  disconnectChatGPT: async () => {},
   createModelProvider: async () => { throw new Error('unused') },
   updateModelProvider: async () => { throw new Error('unused') },
   deleteModelProvider: async () => undefined,
@@ -152,7 +185,205 @@ const api: Api = {
   events: () => () => undefined,
 }
 
+const discoverySample: Discovery = {
+  id: 8, project_id: 1, title: 'Discovery layout', status: 'OPEN', task_id: null,
+  state: { summary: '', findings: [], decisions: [], unresolved_questions: [], inspected_resources: [], commands: [], task_proposals: [] },
+  final_summary: null, last_active_at: '', closed_at: null, current_turn: null,
+  messages: [{ id: 1, sequence: 1, role: 'assistant', content: 'Existing answer', metadata: {}, created_at: '' }],
+}
+
+it('streams without refetching on every token and serializes persisted refreshes', async () => {
+  let release: (value: Discovery) => void = () => undefined
+  const pending = new Promise<Discovery>((resolve) => { release = resolve })
+  const getDiscovery = vi.fn().mockResolvedValueOnce(discoverySample).mockReturnValueOnce(pending).mockResolvedValue(discoverySample)
+  const listDiscoveries = vi.fn(async () => [discoverySample])
+  const discoveryApi = { ...api, getDiscovery, listDiscoveries }
+  const setError = vi.fn()
+  const { rerender } = render(<DiscoveriesView api={discoveryApi} projects={[]} event={null} setError={setError} />)
+  await userEvent.click(await screen.findByRole('button', { name: /Discovery layout/ }))
+  expect(await screen.findByText('Existing answer')).toBeTruthy()
+  vi.useFakeTimers()
+  for (let sequence = 1; sequence <= 100; sequence++) {
+    rerender(<DiscoveriesView api={discoveryApi} projects={[]} setError={setError} event={{ sequence, task_id: null, discovery_id: 8, type: 'discovery.message.delta', payload: { delta: 'x' }, created_at: '' }} />)
+  }
+  expect(getDiscovery).toHaveBeenCalledTimes(1)
+  expect(listDiscoveries).toHaveBeenCalledTimes(1)
+  const event = { sequence: 101, task_id: null, discovery_id: 8, type: 'discovery.turn.completed', payload: {}, created_at: '' }
+  rerender(<DiscoveriesView api={discoveryApi} projects={[]} event={event} setError={setError} />)
+  await act(async () => { vi.advanceTimersByTime(250) })
+  expect(getDiscovery).toHaveBeenCalledTimes(2)
+  rerender(<DiscoveriesView api={discoveryApi} projects={[]} event={{ ...event, sequence: 102, type: 'discovery.proposal.planned' }} setError={setError} />)
+  await act(async () => { vi.advanceTimersByTime(250) })
+  expect(getDiscovery).toHaveBeenCalledTimes(2)
+  await act(async () => { release(discoverySample) })
+  expect(getDiscovery).toHaveBeenCalledTimes(3)
+  expect(setError).not.toHaveBeenCalled()
+})
+
+it('keeps the conversation and draft after a refresh failure and recovers on retry', async () => {
+  const getDiscovery = vi.fn().mockResolvedValueOnce(discoverySample).mockRejectedValueOnce(new Error('Network unavailable')).mockResolvedValue(discoverySample)
+  const discoveryApi = { ...api, listDiscoveries: async () => [discoverySample], getDiscovery }
+  const setError = vi.fn()
+  const { rerender } = render(<DiscoveriesView api={discoveryApi} projects={[]} event={null} setError={setError} />)
+  await userEvent.click(await screen.findByRole('button', { name: /Discovery layout/ }))
+  await userEvent.type(screen.getByLabelText('Message'), 'Keep my draft')
+  rerender(<DiscoveriesView api={discoveryApi} projects={[]} setError={setError} event={{ sequence: 1, task_id: null, discovery_id: 8, type: 'discovery.turn.completed', payload: {}, created_at: '' }} />)
+  expect(await screen.findByText(/Network unavailable/)).toBeTruthy()
+  expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('Keep my draft')
+  expect(screen.getByText('Existing answer')).toBeTruthy()
+  await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
+  await waitFor(() => expect(screen.queryByText(/Network unavailable/)).toBeNull())
+  expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('Keep my draft')
+  expect(setError).not.toHaveBeenCalled()
+})
+
+it('ignores a late response from a previously opened Discovery', async () => {
+  const other = { ...discoverySample, id: 9, title: 'Other discussion' }
+  let release: (value: Discovery) => void = () => undefined
+  const delayed = new Promise<Discovery>((resolve) => { release = resolve })
+  const discoveryApi = { ...api, listDiscoveries: async () => [discoverySample, other], getDiscovery: async (id: number) => id === 8 ? delayed : other }
+  render(<DiscoveriesView api={discoveryApi} projects={[]} event={null} setError={vi.fn()} />)
+  await userEvent.click(await screen.findByRole('button', { name: /Discovery layout/ }))
+  await userEvent.click(screen.getByRole('button', { name: /Other discussion/ }))
+  await userEvent.type(await screen.findByLabelText('Message'), 'Draft in the other discussion')
+  await act(async () => { release(discoverySample) })
+  expect(screen.getByRole('heading', { name: 'Other discussion' })).toBeTruthy()
+  expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('Draft in the other discussion')
+})
+
+it('replaces Send with Stop while planning and preserves the draft after stopping', async () => {
+  const busy = { ...discoverySample, state: { ...discoverySample.state, task_proposals: [{ id: 'feature', title: 'Feature', megaprompt: 'Implement', depends_on: [] }] }, current_turn: { id: 1, kind: 'message', status: 'RUNNING', cancel_requested_at: null, error: null } }
+  const stopDiscovery = vi.fn(async () => ({ ...busy, current_turn: { ...busy.current_turn, status: 'INTERRUPTED' } }))
+  const sendDiscoveryMessage = vi.fn(async () => discoverySample)
+  render(<DiscoveriesView api={{ ...api, listDiscoveries: async () => [busy], getDiscovery: async () => busy, stopDiscovery, sendDiscoveryMessage }} projects={[]} event={null} setError={vi.fn()} />)
+  await userEvent.click(await screen.findByRole('button', { name: /Discovery layout/ }))
+  await userEvent.type(screen.getByLabelText('Message'), 'Draft while waiting')
+  expect(screen.queryByRole('button', { name: 'Send' })).toBeNull()
+  expect(screen.getByText('Planning in progress…')).toBeTruthy()
+  fireEvent.submit(document.querySelector('.chat-composer')!)
+  expect(sendDiscoveryMessage).not.toHaveBeenCalled()
+  await userEvent.click(screen.getByRole('button', { name: 'Stop reasoning' }))
+  await waitFor(() => expect(stopDiscovery).toHaveBeenCalledWith(8))
+  expect(await screen.findByRole('button', { name: 'Send' })).toBeTruthy()
+  expect(screen.getByText('No plan available. Continue the Discovery to complete it.')).toBeTruthy()
+  expect((screen.getByLabelText('Message') as HTMLTextAreaElement).value).toBe('Draft while waiting')
+})
+
+it('keeps one event subscription when opening and closing task detail', async () => {
+  const closeEvents = vi.fn()
+  const events = vi.fn(() => closeEvents)
+  render(<App api={{ ...api, events }} />)
+  await userEvent.click(await screen.findByText('Login flow'))
+  await userEvent.click(await screen.findByRole('button', { name: 'Close task detail' }))
+  expect(events).toHaveBeenCalledTimes(1)
+  expect(closeEvents).not.toHaveBeenCalled()
+})
+
 describe('CARLO board', () => {
+  it('shows every failed check before the stop policy and loads bounded logs on demand', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const stamp = '2026-11-25T18:50:00Z'
+    const failed: Task = { ...task, status: 'FAILED', stage: 'blocked',
+      attempts: [{ number: 48, outcome: 'validation_failed', error_fingerprint: null, progress: {}, artifact_path: null, created_at: stamp }],
+      validations: [
+        { ...task.validations![0], id: 2, attempt: 48, command: 'xcodebuild full test', summary: 'Existing file at resultBundlePath', exit_code: 64, created_at: stamp },
+        { ...task.validations![0], id: 1, attempt: 48, command: 'xcodebuild ui test', summary: 'Xcode tests: 0 passed, 0 failed, 7 skipped.', classification: 'TESTS_SKIPPED', created_at: stamp },
+      ],
+      events: [{ sequence: 42, task_id: task.id, discovery_id: null, type: 'execution.retry_limit_reached', payload: { reason: 'Advisor consultation limit reached (2/2)' }, created_at: stamp }],
+    }
+    const getValidationLog = vi.fn(async () => ({ content: 'Complete command output from artifact', tail_bytes: 64000 }))
+    render(<App api={{ ...api, getTask: async () => failed, getValidationLog }} />)
+    const failure = await screen.findByRole('region', { name: 'Last failure' })
+    expect(within(failure).getByText('Existing file at resultBundlePath')).toBeTruthy()
+    expect(within(failure).getByText(/0 passed, 0 failed, 7 skipped/)).toBeTruthy()
+    const rows = within(failure).getAllByRole('article')
+    expect(rows[2].textContent).toContain('Why execution stopped')
+    expect(getValidationLog).not.toHaveBeenCalled()
+    const details = within(rows[0]).getByText('View log · last 64 KB').parentElement!
+    details.setAttribute('open', '')
+    fireEvent(details, new Event('toggle'))
+    expect(await within(rows[0]).findByText('Complete command output from artifact')).toBeTruthy()
+    expect(getValidationLog).toHaveBeenCalledWith('CAR-1', 2)
+  })
+
+  it.each([
+    ['escalation.failed', { error: 'Advisor plan invalid: changes includes read-only file Sources/Database.swift' }],
+    ['execution.budget_exceeded', { reason: 'Tool call budget exceeded: 80 calls allowed' }],
+    ['execution.retry_limit_reached', { reason: 'Advisor consultation limit reached (2/2); no further Advisor review was requested.' }],
+  ])('shows the specific %s reason when the final execution failure has only an outcome', async (type, payload) => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const reason = 'error' in payload ? payload.error : payload.reason
+    const failed: Task = { ...task, status: 'FAILED', stage: 'blocked', events: [
+      { sequence: 4, task_id: task.id, discovery_id: null, type: 'execution.failed', payload: { outcome: 'failed' }, created_at: task.updated_at },
+      { sequence: 3, task_id: task.id, discovery_id: null, type, payload, created_at: task.updated_at },
+      { sequence: 2, task_id: task.id, discovery_id: null, type: 'execution.started', payload: {}, created_at: task.updated_at },
+      { sequence: 1, task_id: task.id, discovery_id: null, type: 'planning.failed', payload: { error: 'Old unrelated planning failure' }, created_at: task.updated_at },
+    ] }
+    render(<App api={{ ...api, listTasks: async () => [failed], getTask: async () => failed }} />)
+
+    const failure = await screen.findByRole('region', { name: 'Last failure' })
+    expect(within(failure).getByText(reason!)).toBeTruthy()
+    expect(within(failure).queryByText('Old unrelated planning failure')).toBeNull()
+    const activity = screen.getByRole('heading', { name: 'Activity' }).parentElement!
+    expect(within(activity).getByText(reason!)).toBeTruthy()
+  })
+
+  it.each([true, false])('shows the failed check prominently even with events available: %s', async (withEvents) => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const started = '2026-11-15T19:10:00Z'
+    const finished = '2026-11-15T19:15:00Z'
+    const reason = 'Failed to load the test bundle: mapping process and mapped file have different Team IDs'
+    const command = 'xcodebuild test -only-testing:PhotoDiggerUITests/WindowNavigationTests'
+    const failed: Task = { ...task, status: 'FAILED', stage: 'blocked',
+      attempts: [{ number: 9, outcome: 'validation_failed', error_fingerprint: null, progress: {}, artifact_path: null, created_at: started }],
+      validations: [{ command, summary: reason, exit_code: 65, classification: 'PARTIALLY_VERIFIED', failure_count: 1, artifact_path: '/logs/check.log', created_at: finished }],
+      events: withEvents ? [
+        { sequence: 4, task_id: task.id, discovery_id: null, type: 'execution.failed', payload: { outcome: 'failed' }, created_at: finished },
+        { sequence: 3, task_id: task.id, discovery_id: null, type: 'validation.completed', payload: { exit_code: 65, command }, created_at: finished },
+        { sequence: 2, task_id: task.id, discovery_id: null, type: 'execution.budget_exceeded', payload: { reason: 'Previous attempt tool budget exceeded' }, created_at: '2026-11-15T18:00:00Z' },
+        { sequence: 1, task_id: task.id, discovery_id: null, type: 'execution.started', payload: {}, created_at: '2026-11-15T17:00:00Z' },
+      ] : [],
+    }
+    render(<App api={{ ...api, listTasks: async () => [failed], getTask: async () => failed }} />)
+
+    const failure = await screen.findByRole('region', { name: 'Last failure' })
+    expect(within(failure).getByText(command)).toBeTruthy()
+    expect(within(failure).getByText(reason)).toBeTruthy()
+    expect(within(failure).getByText(/Exit code: 65/)).toBeTruthy()
+    expect(within(failure).queryByText('Previous attempt tool budget exceeded')).toBeNull()
+    if (withEvents) {
+      const activity = screen.getByRole('heading', { name: 'Activity' }).parentElement!
+      expect(within(activity).getByText(`Exit code: 65 · ${command}`)).toBeTruthy()
+    }
+  })
+
+  it('keeps a failed check from an older attempt out of a newer failure', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const failed: Task = { ...task, status: 'FAILED', stage: 'blocked',
+      attempts: [{ number: 9, outcome: 'budget_exceeded', error_fingerprint: null, progress: {}, artifact_path: null, created_at: '2026-11-15T19:00:00Z' }],
+      events: [{ sequence: 4, task_id: task.id, discovery_id: null, type: 'execution.budget_exceeded', payload: { reason: 'Current attempt budget exceeded' }, created_at: '2026-11-15T19:15:00Z' }],
+      validations: [{ ...task.validations![0], summary: 'Old check failure', created_at: '2026-11-15T18:00:00Z' }],
+    }
+    render(<App api={{ ...api, listTasks: async () => [failed], getTask: async () => failed }} />)
+    const failure = await screen.findByRole('region', { name: 'Last failure' })
+    expect(within(failure).getByText('Current attempt budget exceeded')).toBeTruthy()
+    expect(within(failure).queryByText('Old check failure')).toBeNull()
+  })
+
+  it('does not attribute a previous execution error to a new failed execution', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const failed: Task = { ...task, status: 'FAILED', stage: 'blocked', events: [
+      { sequence: 3, task_id: task.id, discovery_id: null, type: 'execution.failed', payload: { outcome: 'failed' }, created_at: task.updated_at },
+      { sequence: 2, task_id: task.id, discovery_id: null, type: 'execution.started', payload: {}, created_at: task.updated_at },
+      { sequence: 1, task_id: task.id, discovery_id: null, type: 'escalation.failed', payload: { error: 'Previous execution error' }, created_at: task.updated_at },
+    ] }
+    render(<App api={{ ...api, listTasks: async () => [failed], getTask: async () => failed }} />)
+
+    const failure = await screen.findByRole('region', { name: 'Last failure' })
+    expect(within(failure).queryByText('Previous execution error')).toBeNull()
+    expect(within(failure).getByText('failed', { exact: true })).toBeTruthy()
+  })
+
   it('shows durable scope warnings on the parent with their originating child', async () => {
     window.history.replaceState({}, '', '/?task=CAR-1')
     const parent = { ...task, scope_warnings: [{
@@ -634,7 +865,7 @@ describe('CARLO board', () => {
     } as Api} />)
 
     await userEvent.click(await screen.findByRole('button', { name: /CAR-1.*Login flow/i }))
-    await userEvent.click(await screen.findByRole('button', { name: 'Discuti e correggi' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Discuss and revise' }))
     expect(reworkChat).toHaveBeenCalledWith('CAR-1')
     expect(await screen.findByRole('heading', { name: 'Fix: Login flow' })).toBeTruthy()
     expect(screen.getByText('Il task è fallito. Mostrami la diagnosi e proponi una soluzione.')).toBeTruthy()
@@ -901,6 +1132,7 @@ describe('CARLO board', () => {
     const updateModelProvider = vi.fn(async () => provider)
     const updateAgentProfile = vi.fn(async (_name: string, input: Partial<AgentProfileSettings>) => {
       if (input.context_policy) profile.context_policy = input.context_policy
+      if (input.execution_policy) profile.execution_policy = input.execution_policy
       return profile
     })
     const packageSettings: AgentPackage[] = [
@@ -1002,6 +1234,20 @@ describe('CARLO board', () => {
     expect(screen.getByRole('option', { name: '16k' })).toBeTruthy()
     await userEvent.click(screen.getByRole('button', { name: 'Save plan' }))
     expect(updateAgentProfile).toHaveBeenLastCalledWith('plan', expect.objectContaining({ context_policy: {} }))
+    await userEvent.type(screen.getByLabelText('Maximum attempts for plan'), '4')
+    await userEvent.type(screen.getByLabelText('Maximum escalations for plan'), '0')
+    await userEvent.type(screen.getByLabelText('Maximum tool calls for plan'), '30')
+    await userEvent.type(screen.getByLabelText('Cost cap USD for plan'), '0.25')
+    await userEvent.click(screen.getByRole('button', { name: 'Save plan' }))
+    expect(updateAgentProfile).toHaveBeenLastCalledWith('plan', expect.objectContaining({ execution_policy: {
+      max_attempts: 4, max_escalations: 0, max_tool_calls: 30, max_cost_usd: '0.25',
+    } }))
+    await userEvent.clear(screen.getByLabelText('Maximum attempts for plan'))
+    await userEvent.clear(screen.getByLabelText('Maximum escalations for plan'))
+    await userEvent.clear(screen.getByLabelText('Maximum tool calls for plan'))
+    await userEvent.clear(screen.getByLabelText('Cost cap USD for plan'))
+    await userEvent.click(screen.getByRole('button', { name: 'Save plan' }))
+    expect(updateAgentProfile).toHaveBeenLastCalledWith('plan', expect.objectContaining({ execution_policy: {} }))
     updateAgentProfile.mockRejectedValueOnce(new Error('save failed'))
     await userEvent.click(screen.getByRole('button', { name: 'Save plan' }))
     await waitFor(() => expect(screen.queryByRole('status', { name: 'plan saved' })).toBeNull())
@@ -1024,6 +1270,54 @@ describe('CARLO board', () => {
     expect(within(agent).getAllByRole('listitem')).toHaveLength(2)
     expect(within(agent).getByText(/implementation.*omlx.*Qwen3.6/)).toBeTruthy()
     expect(within(agent).getAllByText(/coder-expert/)).toHaveLength(2)
+  })
+
+  it('shows configuration changes within one profile and runtime outcomes', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const initial = { task_id: 'CAR-1', profile_id: 3, profile: 'implementation', provider: 'same', model: 'same', configuration_id: 'first-config', configuration: {} }
+    const changed = { ...initial, configuration_id: 'second-config' }
+    const configured = { ...task, agent_execution: changed, agent_history: [initial, changed], agent_metrics: {
+      jobs: 3, completed: 2, failed: 1, verified: 1, validation_failed: 1, duration_seconds: 12.5, by_profile: [{
+        profile: 'implementation', model_provider: 'same', model: 'same', jobs: 3, retries: 1,
+        completed: 2, failed: 1, verified: 1, validation_failed: 1, duration_seconds: 12.5,
+      }],
+    } }
+    render(<App api={{ ...api, getTask: async () => configured }} />)
+    const agent = await screen.findByRole('region', { name: 'Coding agent' })
+    expect(within(agent).getByText('Configuration second-config')).toBeTruthy()
+    await userEvent.click(within(agent).getByText('Agent changes'))
+    expect(within(agent).getAllByRole('listitem')).toHaveLength(2)
+    expect(within(agent).getByText(/Configuration changed/)).toBeTruthy()
+    const results = screen.getByRole('region', { name: 'Model costs' })
+    expect(within(results).getByText(/3 executions.*1 retries.*2 completed.*1 failed/)).toBeTruthy()
+    expect(within(results).getByText(/Validation passed: 1.*Validation failed: 1/)).toBeTruthy()
+    expect(within(results).getByText(/A completed execution means the agent finished/)).toBeTruthy()
+  })
+
+  it('combines outcomes and tokens by exact profile, provider and model without hiding unmatched history', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const outcome = { profile: 'implementation', model_provider: 'first', model: 'same-model', jobs: 3, retries: 1,
+      completed: 2, failed: 1, verified: 1, validation_failed: 1, duration_seconds: 125 }
+    const usage = { profile: 'implementation', model_provider: 'first', model: 'same-model', calls: 5,
+      priced_calls: 5, cost_usd: '0.20', input_tokens: 100, output_tokens: 25, cache_read_tokens: 50,
+      cache_write_tokens: 10, cache_write_1h_tokens: 5, cost_sources: ['catalog'] }
+    const combined: Task = { ...task, agent_metrics: { ...outcome, by_profile: [outcome, { ...outcome, model_provider: 'second', jobs: 7 }] },
+      model_cost: { ...usage, calls: 8, currency: 'USD', unpriced_calls: 3, started_at: null,
+        by_model: [usage, { ...usage, profile: 'advisor', calls: 3, priced_calls: 0, cost_usd: null }] } }
+    render(<App api={{ ...api, getTask: async () => combined }} />)
+    const results = await screen.findByRole('region', { name: 'Model costs' })
+    const worker = within(results).getByRole('article', { name: 'implementation · first · same-model' })
+    expect(within(worker).getByText(/3 executions.*1 retries.*2 completed.*1 failed/)).toBeTruthy()
+    expect(within(worker).getByText('$0.2000')).toBeTruthy()
+    expect(within(worker).getByText('160')).toBeTruthy()
+    expect(within(worker).getByText('25')).toBeTruthy()
+    expect(within(worker).getByText('50')).toBeTruthy()
+    const advisor = within(results).getByRole('article', { name: 'Advisor · first · same-model' })
+    expect(within(advisor).getByText('Unknown')).toBeTruthy()
+    expect(within(advisor).queryByText(/3 executions/)).toBeNull()
+    const other = within(results).getByRole('article', { name: 'implementation · second · same-model' })
+    expect(within(other).getByText(/7 executions/)).toBeTruthy()
+    expect(within(other).getByText('Token usage not recorded.')).toBeTruthy()
   })
 
   it('refreshes the parent agent when a child starts and retains changes between children', async () => {
@@ -1058,10 +1352,11 @@ describe('CARLO board', () => {
     expect(within(costs).queryByText('Unknown + unknown')).toBeNull()
     expect(within(costs).getAllByText('Unknown')).toHaveLength(2)
     unmount()
-    const recovered = { ...unpriced, model_cost: { ...unpriced.model_cost, priced_calls: 1, unpriced_calls: 0, recovered_calls: 1, cost_usd: '0.002', by_model: [{ ...unpriced.model_cost.by_model[0], priced_calls: 1, cost_usd: '0.002' }] } }
+    const recovered = { ...unpriced, model_cost: { ...unpriced.model_cost, priced_calls: 1, unpriced_calls: 0, recovered_calls: 1, cost_usd: '0.002', by_model: [{ ...unpriced.model_cost.by_model[0], priced_calls: 1, cost_usd: '0.002', cost_sources: ['provider', 'catalog'] }] } }
     render(<App api={{ ...api, getTask: async () => recovered }} />)
     const recoveredCosts = await screen.findByRole('region', { name: 'Model costs' })
     expect(within(recoveredCosts).getByText('1 call estimated from recorded tokens and currently available rates.')).toBeTruthy()
+    expect(within(recoveredCosts).getByText('Provider charge · Catalog estimate')).toBeTruthy()
   })
 
   it('only asks for a provider API key when authentication is enabled', async () => {
@@ -1130,7 +1425,7 @@ describe('CARLO board', () => {
     }} projects={[]} event={null} setError={() => undefined} />)
 
     await userEvent.click(await screen.findByRole('button', { name: /CSV direction/ }))
-    const input = screen.getByLabelText('Allega file')
+    const input = screen.getByLabelText('Attach files')
     const file = new File(['{"ok":true}'], 'sample.json', { type: 'application/json' })
     await userEvent.upload(input, file)
 
@@ -1159,7 +1454,7 @@ describe('CARLO board', () => {
 
     await userEvent.click(await screen.findByRole('button', { name: /Image review/ }))
     const file = new File(['image'], 'preview.png', { type: 'image/png' })
-    await userEvent.upload(screen.getByLabelText('Allega file'), file)
+    await userEvent.upload(screen.getByLabelText('Attach files'), file)
 
     const composer = screen.getByLabelText('Message').closest('form')!
     const preview = within(composer).getByRole('img', { name: 'preview.png' })
@@ -1290,7 +1585,7 @@ describe('CARLO board', () => {
     render(<DiscoveriesView api={{ ...api, listDiscoveries: async () => [discovery], getDiscovery: async () => discovery, deleteDiscovery }} projects={[]} event={null} setError={() => undefined} />)
     await userEvent.click(await screen.findByRole('button', { name: /Old discovery/ }))
     await userEvent.click(screen.getByRole('button', { name: 'Delete Discovery' }))
-    await userEvent.click(screen.getByRole('button', { name: 'Elimina' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Delete' }))
     await waitFor(() => expect(deleteDiscovery).toHaveBeenCalledWith(14))
   })
 

@@ -1,4 +1,6 @@
+import { t, tr, useLocale, getLocale, LanguageSelector } from './i18n'
 import { FormEvent, useCallback, useEffect, useState } from 'react'
+import { profileLabel } from './agentProfiles'
 
 import type {
   AgentProfileSettings,
@@ -9,6 +11,7 @@ import type {
   Event,
   ModelProvider,
   PiSettings,
+  SubscriptionLogin,
 } from './api'
 
 export function SettingsView({ api, event, setError }: {
@@ -16,6 +19,7 @@ export function SettingsView({ api, event, setError }: {
   event: Event | null
   setError: (message: string) => void
 }) {
+  useLocale()
   const [section, setSection] = useState<'models' | 'agents'>('models')
   const [providers, setProviders] = useState<ModelProvider[]>([])
   const [models, setModels] = useState<AvailableModel[]>([])
@@ -38,7 +42,7 @@ export function SettingsView({ api, event, setError }: {
       setSkills(nextSkills)
       setPackages(nextPackages)
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Could not load Settings')
+      setError(cause instanceof Error ? cause.message : t("settings.could_not_load_settings"))
     }
   }, [api, setError])
 
@@ -54,7 +58,7 @@ export function SettingsView({ api, event, setError }: {
       await operation()
       await load()
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Settings update failed')
+      setError(cause instanceof Error ? cause.message : t("settings.settings_update_failed"))
     }
   }
 
@@ -64,7 +68,7 @@ export function SettingsView({ api, event, setError }: {
       await load()
       return true
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Settings update failed')
+      setError(cause instanceof Error ? cause.message : t("settings.settings_update_failed"))
       return false
     }
   }
@@ -75,7 +79,7 @@ export function SettingsView({ api, event, setError }: {
       await load()
       return true
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Settings update failed')
+      setError(cause instanceof Error ? cause.message : t("settings.settings_update_failed"))
       return false
     }
   }
@@ -86,29 +90,31 @@ export function SettingsView({ api, event, setError }: {
       await load()
       return true
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Package deletion failed')
+      setError(cause instanceof Error ? cause.message : t("settings.package_deletion_failed"))
       return false
     }
   }
 
   return <main className="settings-page">
     <header className="settings-heading">
-      <div><span>CONTROL PLANE</span><h1>Settings</h1></div>
-      <nav aria-label="Settings sections">
-        <button className={section === 'models' ? 'active' : ''} onClick={() => setSection('models')}>Models</button>
-        <button className={section === 'agents' ? 'active' : ''} onClick={() => setSection('agents')}>Coding agents</button>
+      <div><span>{t("settings.control_plane")}</span><h1>{t("app.settings")}</h1></div>
+      <nav aria-label={t("settings.settings_sections")}>
+        <button className={section === 'models' ? 'active' : ''} onClick={() => setSection('models')}>{t("settings.models")}</button>
+        <button className={section === 'agents' ? 'active' : ''} onClick={() => setSection('agents')}>{t("settings.coding_agents")}</button>
       </nav>
+      <LanguageSelector />
     </header>
 
     {section === 'models' ? <>
+      <ChatGPTConnection api={api} connected={providers.some(provider => provider.kind === 'pi-subscription' && provider.active)} reload={load} />
       <section className="settings-section">
-        <header><div><span>CONNECTIONS</span><h2>Model providers</h2></div><button onClick={() => setAdding(true)}>+ Provider</button></header>
+        <header><div><span>{t("settings.connections")}</span><h2>{t("settings.model_providers")}</h2></div><button onClick={() => setAdding(true)}>{t("settings.provider")}</button></header>
         <div className="provider-grid">
           {providers.map((provider) => {
             const catalog = models.filter((model) => model.model_provider_id === provider.id)
             return <ProviderCard key={provider.id} provider={provider} catalog={catalog} api={api} action={action} />
           })}
-          {!providers.length && <div className="settings-empty"><b>No model providers</b><p>Add an OpenAI-compatible endpoint to let CARLO own Pi configuration.</p></div>}
+          {!providers.length && <div className="settings-empty"><b>{t("settings.no_model_providers")}</b><p>{t("settings.add_an_openai_compatible_endpoint_to_let_carlo")}</p></div>}
         </div>
       </section>
       {pi && <CompactionSettings value={pi} save={(input) => action(() => api.updatePiSettings(input))} />}
@@ -124,10 +130,77 @@ export function SettingsView({ api, event, setError }: {
         await load()
         setAddingPackage(false)
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : 'Package installation failed')
+        setError(cause instanceof Error ? cause.message : t("settings.package_installation_failed"))
       }
     }} />}
   </main>
+}
+
+function ChatGPTConnection({ api, connected, reload }: { api: Api; connected: boolean; reload: () => Promise<void> }) {
+  const [login, setLogin] = useState<SubscriptionLogin | null>(null)
+  const [working, setWorking] = useState(false)
+  const [error, setError] = useState('')
+  const pending = login?.status === 'starting' || login?.status === 'waiting'
+
+  useEffect(() => {
+    if (!login || !pending) return
+    let active = true
+    const timer = window.setTimeout(async () => {
+      try {
+        const next = await api.getChatGPTLogin(login.id)
+        if (!active) return
+        setLogin(next)
+        if (next.status === 'connected') await reload()
+      } catch (cause) {
+        if (active) {
+          setError(cause instanceof Error ? cause.message : t("settings.impossibile_verificare_il_collegamento_riprova"))
+          setLogin(null)
+        }
+      }
+    }, 1000)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [api, login, pending, reload])
+
+  async function connect() {
+    setWorking(true)
+    setError('')
+    try { setLogin(await api.startChatGPTLogin()) }
+    catch (cause) { setError(cause instanceof Error ? cause.message : t("settings.accesso_non_avviato")) }
+    finally { setWorking(false) }
+  }
+
+  async function stop(disconnect: boolean) {
+    setWorking(true)
+    setError('')
+    try {
+      if (disconnect) await api.disconnectChatGPT()
+      else if (login) await api.cancelChatGPTLogin(login.id)
+      setLogin(null)
+      await reload()
+    } catch (cause) { setError(cause instanceof Error ? cause.message : t("settings.operazione_non_completata")) }
+    finally { setWorking(false) }
+  }
+
+  return <section className="settings-section chatgpt-connection" aria-label={t("settings.chatgpt_subscription")}>
+    <header><div><span>{t("settings.account_connection")}</span><h2>{t("settings.chatgpt_subscription")}</h2></div>
+      {connected
+        ? <button disabled={working} onClick={() => void stop(true)}>{t("settings.scollega_chatgpt")}</button>
+        : <button disabled={working || pending} onClick={() => void connect()}>{t("settings.collega_chatgpt")}</button>}
+    </header>
+    <p>{t("settings.usa_la_quota_del_tuo_abbonamento_tramite_pi")}</p>
+    <p role="status">{pending ? t("settings.autorizzazione_in_attesa") : connected ? t("settings.collegato_abbonamento_chatgpt") : login?.status === 'failed' ? t(login.message || 'subscription.connection_failed') : t("settings.non_collegato")}</p>
+    {pending && <div className="subscription-login">
+      {login?.verification_uri && login.user_code ? <>
+        <p>{t("settings.apri_openai_nel_tuo_browser_accedi_anche_con")}</p>
+        <code aria-label={t("settings.codice_dispositivo")}>{login.user_code}</code>
+        <a className="button" href={login.verification_uri} target="_blank" rel="noopener noreferrer">{t("settings.autorizza_su_openai")}</a>
+        <p>{t("settings.puoi_usare_questo_browser_non_serve_aprire_il")}</p>
+      </> : <p>{t("settings.pi_sta_preparando_il_codice_di_accesso")}</p>}
+      <button disabled={working} onClick={() => void stop(false)}>{t("settings.annulla_collegamento")}</button>
+    </div>}
+    {error && <p className="provider-error" role="alert">{error}</p>}
+    <p>{t("settings.esaurita_la_quota_o_scaduta_l_autorizzazione_carlo")}</p>
+  </section>
 }
 
 function DefaultResources({ value, packages, skills, save, add, remove, action, api }: {
@@ -143,22 +216,22 @@ function DefaultResources({ value, packages, skills, save, add, remove, action, 
   const [saved, setSaved] = useState(false)
   const [deleted, setDeleted] = useState(false)
   return <section className="settings-section default-resources">
-    <header><div><span>EVERY SESSION</span><h2>Global Pi packages</h2></div><button onClick={add}>+ Package</button></header>
-    <p>CARLO installs these explicit Pi package sources and keeps unpinned packages updated. Defaults are inherited by every profile.</p>
-    {deleted && <div className="profile-save"><span role="status" aria-label="Package deleted">Deleted ✓</span></div>}
+    <header><div><span>{t("settings.every_session")}</span><h2>{t("settings.global_pi_packages")}</h2></div><button onClick={add}>{t("settings.package")}</button></header>
+    <p>{t("settings.carlo_installs_these_explicit_pi_package_sources_and")}</p>
+    {deleted && <div className="profile-save"><span role="status" aria-label={t("settings.package_deleted")}>{t("settings.deleted")}</span></div>}
     <div className="package-grid">{packages.map((item) => <article className="package-card" key={item.name}>
-      <header><div><b>{item.name}</b><small>{item.source}</small></div><em className={(item.last_update_status || '').toLowerCase()}>{item.last_update_status || 'NEVER'}</em></header>
-      <p>{item.active_version ? item.active_version.slice(0, 16) : 'Not installed'} · {item.pinned ? 'Pinned' : 'Unpinned'}</p>
+      <header><div><b>{item.name}</b><small>{item.source}</small></div><em className={(item.last_update_status || '').toLowerCase()}>{item.last_update_status || t("settings.never")}</em></header>
+      <p>{item.active_version ? item.active_version.slice(0, 16) : t("settings.not_installed")} · {item.pinned ? t("settings.pinned") : t("settings.unpinned")}</p>
       {item.last_update_error && <p className="provider-error">{item.last_update_error}</p>}
-      {!!item.resources?.skills?.length && <small>Skills: {item.resources.skills.join(' · ')}</small>}
+      {!!item.resources?.skills?.length && <small>{tr("settings.skills", { value: item.resources.skills.join(' · ') })}</small>}
       <footer>
-        <label className="switch"><input type="checkbox" checked={!!item.is_default} disabled={!item.id || item.enabled === false} onChange={(event) => void action(() => api.updatePackage(item.id!, { is_default: event.target.checked }))} />Default</label>
-        <button disabled={!item.id} onClick={() => void action(() => api.refreshPackage(item.id!))}>Update now</button>
-        <button disabled={!item.id} onClick={() => item.id && void action(() => api.updatePackage(item.id!, { enabled: item.enabled === false }))}>{item.enabled === false ? 'Enable' : 'Disable'}</button>
-        <button aria-label={`Delete ${item.name}`} className="danger" disabled={!item.id} onClick={() => item.id && window.confirm(`Delete ${item.name} from CARLO? Historical session artifacts will be retained.`) && void remove(item.id).then(setDeleted)}>Delete</button>
+        <label className="switch">{tr("settings.default", { value: <input type="checkbox" checked={!!item.is_default} disabled={!item.id || item.enabled === false} onChange={(event) => void action(() => api.updatePackage(item.id!, { is_default: event.target.checked }))} /> })}</label>
+        <button disabled={!item.id} onClick={() => void action(() => api.refreshPackage(item.id!))}>{t("app.update_now")}</button>
+        <button disabled={!item.id} onClick={() => item.id && void action(() => api.updatePackage(item.id!, { enabled: item.enabled === false }))}>{item.enabled === false ? t("settings.enable") : t("settings.disable")}</button>
+        <button aria-label={t("settings.delete_2", { name: item.name })} className="danger" disabled={!item.id} onClick={() => item.id && window.confirm(t("settings.delete_from_carlo_historical_session_artifacts_will_be", { name: item.name })) && void remove(item.id).then(setDeleted)}>{t("settings.delete")}</button>
       </footer>
     </article>)}</div>
-    {!packages.length && <div className="settings-empty"><b>No Pi packages</b><p>Add an npm or Git package source.</p></div>}
+    {!packages.length && <div className="settings-empty"><b>{t("settings.no_pi_packages")}</b><p>{t("settings.add_an_npm_or_git_package_source")}</p></div>}
     <form key={value.default_skills.join(',')} onChange={() => setSaved(false)} onSubmit={(event) => {
       event.preventDefault()
       setSaved(false)
@@ -167,8 +240,8 @@ function DefaultResources({ value, packages, skills, save, add, remove, action, 
         default_skills: data.getAll('skills').map(String),
       }).then(setSaved)
     }}>
-      <ResourceChoices legend="Standalone default skills" name="skills" values={skills} selected={value.default_skills} labelPrefix="Default" />
-      <div className="profile-save"><button type="submit">Save default skills</button>{saved && <span role="status" aria-label="Default resources saved">Saved ✓</span>}</div>
+      <ResourceChoices legend={t("settings.standalone_default_skills")} name="skills" values={skills} selected={value.default_skills} labelPrefix="Default" />
+      <div className="profile-save"><button type="submit">{t("settings.save_default_skills")}</button>{saved && <span role="status" aria-label={t("settings.default_resources_saved")}>{t("settings.saved")}</span>}</div>
     </form>
   </section>
 }
@@ -183,7 +256,7 @@ function ResourceChoices({ legend, name, values, selected, disabled = [], labelP
 }) {
   return <fieldset><legend>{legend}</legend><div className="profile-skills">{values.map((resource) => {
     const inherited = disabled.includes(resource.name)
-    return <label key={resource.name}><input aria-label={`${labelPrefix} ${resource.name}`} name={name} value={resource.name} type="checkbox" defaultChecked={inherited || selected.includes(resource.name)} disabled={inherited} />{resource.name}{resource.revision && <small>{resource.revision.slice(0, 7)}</small>}{inherited && <small>default</small>}</label>
+    return <label key={resource.name}><input aria-label={t("settings.message", { labelPrefix: labelPrefix, name: resource.name })} name={name} value={resource.name} type="checkbox" defaultChecked={inherited || selected.includes(resource.name)} disabled={inherited} />{resource.name}{resource.revision && <small>{resource.revision.slice(0, 7)}</small>}{inherited && <small>{t("settings.default_2")}</small>}</label>
   })}</div></fieldset>
 }
 
@@ -197,31 +270,34 @@ function ProviderCard({ provider, catalog, api, action }: {
 }) {
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
+  const displayName = provider.kind === 'pi-subscription' ? t('settings.chatgpt_subscription') : provider.name
   const filtered = catalog.filter((model) => `${model.display_name || ''} ${model.external_id}`.toLowerCase().includes(query.trim().toLowerCase()))
   const pages = Math.max(1, Math.ceil(filtered.length / MODELS_PER_PAGE))
   const current = Math.min(page, pages - 1)
   const visible = filtered.slice(current * MODELS_PER_PAGE, current * MODELS_PER_PAGE + MODELS_PER_PAGE)
   return <article className="provider-card">
     <header>
-      <div><i className={provider.last_refresh_status.toLowerCase()} /><span>{provider.slug}</span><h3>{provider.name}</h3></div>
-      <button aria-label={`Refresh ${provider.name}`} onClick={() => void action(() => api.refreshModelProvider(provider.id))}>Refresh</button>
+      <div><i className={provider.last_refresh_status.toLowerCase()} /><span>{provider.slug}</span><h3>{displayName}</h3></div>
+      <button aria-label={t("settings.refresh_2", { name: displayName })} onClick={() => void action(() => api.refreshModelProvider(provider.id))}>{t("settings.refresh")}</button>
     </header>
-    <dl><dt>Endpoint</dt><dd>{provider.base_url}</dd><dt>Credential</dt><dd>{provider.credential_hint || 'Not required'}</dd><dt>Catalog</dt><dd>{catalog.length} models · {provider.last_refresh_status}</dd></dl>
-    {provider.last_refresh_error && <p className="provider-error">{provider.last_refresh_error}</p>}
-    <label className="model-filter"><span aria-hidden="true">⌕</span><input aria-label={`Filter ${provider.name} models`} placeholder="Filter models…" value={query} onChange={(event) => { setQuery(event.target.value); setPage(0) }} /></label>
+    <dl><dt>{t("settings.endpoint")}</dt><dd>{provider.base_url}</dd><dt>{t("settings.credential")}</dt><dd>{provider.credential_hint || t("settings.not_required")}</dd><dt>{t("settings.catalog")}</dt><dd>{tr("settings.models_2", { count: catalog.length, last_refresh_status: provider.last_refresh_status })}</dd></dl>
+    {provider.last_refresh_error && <p className="provider-error">{t(provider.last_refresh_error)}</p>}
+    <label className="model-filter"><span aria-hidden="true">⌕</span><input aria-label={t("settings.filter_models", { name: provider.name })} placeholder={t("settings.filter_models_2")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(0) }} /></label>
     <div className="model-ledger">
       {visible.map((model) => <ModelRow key={model.id} model={model} api={api} action={action} />)}
-      {!catalog.length && <p>No models loaded. Refresh this provider.</p>}
-      {!!catalog.length && !filtered.length && <p>No models match “{query}”.</p>}
+      {!catalog.length && <p>{t("settings.no_models_loaded_refresh_this_provider")}</p>}
+      {!!catalog.length && !filtered.length && <p>{tr("settings.no_models_match", { query: query })}</p>}
     </div>
-    {pages > 1 && <nav className="model-pager" aria-label={`${provider.name} model pages`}>
-      <button disabled={current === 0} onClick={() => setPage(current - 1)}>← Prev</button>
+    {pages > 1 && <nav className="model-pager" aria-label={t("settings.model_pages", { name: provider.name })}>
+      <button disabled={current === 0} onClick={() => setPage(current - 1)}>{t("settings.prev")}</button>
       <span>{current + 1} / {pages}</span>
-      <button disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>Next →</button>
+      <button disabled={current >= pages - 1} onClick={() => setPage(current + 1)}>{t("settings.next")}</button>
     </nav>}
     <footer>
-      <button onClick={() => void action(() => api.updateModelProvider(provider.id, { active: !provider.active }))}>{provider.active ? 'Disable' : 'Enable'}</button>
-      <button className="danger" onClick={() => window.confirm(`Delete ${provider.name}?`) && void action(() => api.deleteModelProvider(provider.id))}>Delete</button>
+      {provider.kind === 'pi-subscription' ? <span>{t("settings.gestisci_l_accesso_dalla_sezione_chatgpt_subscription")}</span> : <>
+      <button onClick={() => void action(() => api.updateModelProvider(provider.id, { active: !provider.active }))}>{provider.active ? t("settings.disable") : t("settings.enable")}</button>
+      <button className="danger" onClick={() => window.confirm(t("settings.delete_3", { name: provider.name })) && void action(() => api.deleteModelProvider(provider.id))}>{t("settings.delete")}</button>
+      </>}
     </footer>
   </article>
 }
@@ -234,8 +310,8 @@ function ModelRow({ model, api, action }: {
   return <details className="model-row">
     <summary><span><b>{model.display_name || model.external_id}</b><small>{model.external_id}</small></span><span className="model-row-state"><em className={model.selectable ? 'available' : ''}>{model.status}</em></span></summary>
     <div>
-      <p>{formatTokens(model.effective_context_window)} context · {formatTokens(model.effective_max_tokens)} output</p>
-      {model.reserve_tokens != null && <p><b>{model.reserve_tokens.toLocaleString()} reserved</b> · {model.keep_recent_tokens?.toLocaleString()} recent</p>}
+      <p>{tr("settings.context_output", { value: formatTokens(model.effective_context_window), value2: formatTokens(model.effective_max_tokens) })}</p>
+      {model.reserve_tokens != null && <p>{tr("settings.recent", { value: <b>{tr("settings.reserved", { value: model.reserve_tokens.toLocaleString(getLocale()) })}</b>, value2: model.keep_recent_tokens?.toLocaleString(getLocale()) })}</p>}
       <form onSubmit={(event) => {
         event.preventDefault()
         const data = new FormData(event.currentTarget)
@@ -244,9 +320,9 @@ function ModelRow({ model, api, action }: {
           max_tokens_override: optionalNumber(data.get('output')),
         }))
       }}>
-        <label>Context override<input name="context" type="number" min="1" defaultValue={model.context_window_override || ''} placeholder={String(model.discovered_context_window || '')} /></label>
-        <label>Output override<input name="output" type="number" min="1" defaultValue={model.max_tokens_override || ''} placeholder={String(model.discovered_max_tokens || '')} /></label>
-        <button type="submit">Save limits</button>
+        <label>{tr("settings.context_override", { value: <input name="context" type="number" min="1" defaultValue={model.context_window_override || ''} placeholder={String(model.discovered_context_window || '')} /> })}</label>
+        <label>{tr("settings.output_override", { value: <input name="output" type="number" min="1" defaultValue={model.max_tokens_override || ''} placeholder={String(model.discovered_max_tokens || '')} /> })}</label>
+        <button type="submit">{t("settings.save_limits")}</button>
       </form>
     </div>
   </details>
@@ -254,8 +330,8 @@ function ModelRow({ model, api, action }: {
 
 function CompactionSettings({ value, save }: { value: PiSettings; save: (input: Partial<PiSettings>) => Promise<void> }) {
   return <section className="settings-section compaction-card">
-    <header><div><span>PI RUNTIME</span><h2>Context compaction</h2></div></header>
-    <p>CARLO calculates token limits from the selected model. Output capacity is always protected.</p>
+    <header><div><span>{t("settings.pi_runtime")}</span><h2>{t("settings.context_compaction")}</h2></div></header>
+    <p>{t("settings.carlo_calculates_token_limits_from_the_selected_model")}</p>
     <form onSubmit={(event) => {
       event.preventDefault()
       const data = new FormData(event.currentTarget)
@@ -265,10 +341,10 @@ function CompactionSettings({ value, save }: { value: PiSettings; save: (input: 
         keep_recent_percent: Number(data.get('recent')),
       })
     }}>
-      <label className="switch"><input name="enabled" type="checkbox" defaultChecked={value.compaction_enabled} />Automatic compaction</label>
-      <label>Reserve context<input name="reserve" type="number" min="1" max="90" defaultValue={value.reserve_percent} /><span>%</span></label>
-      <label>Keep recent<input name="recent" type="number" min="1" max="90" defaultValue={value.keep_recent_percent} /><span>%</span></label>
-      <button type="submit">Save compaction</button>
+      <label className="switch">{tr("settings.automatic_compaction", { value: <input name="enabled" type="checkbox" defaultChecked={value.compaction_enabled} /> })}</label>
+      <label>{tr("settings.reserve_context", { value: <input name="reserve" type="number" min="1" max="90" defaultValue={value.reserve_percent} />, value2: <span>%</span> })}</label>
+      <label>{tr("settings.keep_recent", { value: <input name="recent" type="number" min="1" max="90" defaultValue={value.keep_recent_percent} />, value2: <span>%</span> })}</label>
+      <button type="submit">{t("settings.save_compaction")}</button>
     </form>
   </section>
 }
@@ -286,8 +362,9 @@ function AgentProfiles({ profiles, providers, models, packages, skills, defaults
   const [selectedModels, setSelectedModels] = useState<Record<string, string>>({})
   const [selectedCaps, setSelectedCaps] = useState<Record<string, string>>({})
   return <section className="settings-section agent-settings">
-    <header><div><span>PI PROFILES</span><h2>Coding agents</h2></div></header>
+    <header><div><span>{t("settings.carlo_profiles")}</span><h2>{t("settings.coding_agents")}</h2></div></header>
     <div className="profile-list">{profiles.map((profile) => {
+      const label = profileLabel(profile.name)
       const initial = profile.available_model_id ? String(profile.available_model_id) : ''
       const savedCap = typeof profile.context_policy.context_window_tokens === 'number' ? profile.context_policy.context_window_tokens : null
       const modelId = selectedModels[profile.name] ?? initial
@@ -316,47 +393,65 @@ function AgentProfiles({ profiles, providers, models, packages, skills, defaults
         const contextPolicy = { ...profile.context_policy }
         if (cap == null) delete contextPolicy.context_window_tokens
         else contextPolicy.context_window_tokens = cap
+        const executionPolicy: NonNullable<AgentProfileSettings['execution_policy']> = {}
+        for (const key of ['max_attempts', 'max_escalations', 'max_tool_calls'] as const) {
+          const value = optionalNumber(data.get(key))
+          if (value != null) executionPolicy[key] = value
+        }
+        const costCap = String(data.get('max_cost_usd') || '').trim()
+        if (costCap) executionPolicy.max_cost_usd = costCap
         void save(profile.name, {
           available_model_id: Number(selection),
           effort: String(data.get('effort')) || null,
           default_packages: selectedPackages,
           default_skills: selectedSkills,
           ...(cap !== savedCap ? { context_policy: contextPolicy } : {}),
+          ...(JSON.stringify(executionPolicy) !== JSON.stringify(profile.execution_policy || {}) ? { execution_policy: executionPolicy } : {}),
         }).then((ok) => ok && setSaved(profile.name))
       }}>
-        <div><span>{profile.provider}</span><h3>{profile.name}</h3><small>{profile.default_skills.join(' · ') || 'No skills'}</small></div>
-        <div className="profile-controls"><label>Model for {profile.name}<select name="model" value={modelId} required onChange={(event) => {
+        <div><span>{profile.provider}</span><h3>{label}</h3>{label === 'Advisor' && <p>{t("settings.diagnoses_failures_and_revises_the_strategy_before_retrying")}</p>}<small>{profile.default_skills.join(' · ') || t("settings.no_skills")}</small></div>
+        <div className="profile-controls"><label>{tr("settings.model_for", { label: label, value: <select name="model" value={modelId} required onChange={(event) => {
           setSelectedModels((current) => ({ ...current, [profile.name]: event.target.value }))
           setSelectedCaps((current) => ({ ...current, [profile.name]: '' }))
         }}>
-          <option value="">Not configured — choose a managed model</option>
+          <option value="">{t("settings.not_configured_choose_a_managed_model")}</option>
           {providers.filter((provider) => provider.active).map((provider) => {
             const available = models.filter((model) => model.model_provider_id === provider.id && model.selectable)
-            return available.length ? <optgroup label={provider.name} key={provider.id}>
+            return available.length ? <optgroup label={provider.kind === 'pi-subscription' ? t('settings.chatgpt_subscription') : provider.name} key={provider.id}>
               {available.map((model) => <option value={model.id} key={model.id}>{provider.slug} — {model.external_id}</option>)}
             </optgroup> : null
           })}
-        </select></label>
-        <label>Reasoning for {profile.name}<select name="effort" defaultValue={profile.effort || ''}>
-          <option value="">Model default</option>
+        </select> })}</label>
+        <label>{tr("settings.reasoning_for", { label: label, value: <select name="effort" defaultValue={profile.effort || ''}>
+          <option value="">{t("settings.model_default")}</option>
           {['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((level) => <option value={level} key={level}>{level}</option>)}
-        </select></label>
-        <details className="profile-context">
-          <summary>Context window · {capSelection ? 'Override' : 'Model default'} ({contextWindowLabel(shownWindow)})</summary>
-          <label>Context window for {profile.name}<select name="context_limit" value={capSelection} onChange={(event) => setSelectedCaps((current) => ({ ...current, [profile.name]: event.target.value }))}>
-            <option value="">Model default ({contextWindowLabel(modelWindow)})</option>
+        </select> })}</label>
+        <fieldset className="profile-context">
+          <legend>{tr("settings.context_window", { value: capSelection ? t("settings.override") : t("settings.model_default"), value2: contextWindowLabel(shownWindow) })}</legend>
+          <label>{tr("settings.context_window_for", { label: label, value: <select name="context_limit" value={capSelection} onChange={(event) => setSelectedCaps((current) => ({ ...current, [profile.name]: event.target.value }))}>
+            <option value="">{tr("settings.model_default_2", { value: contextWindowLabel(modelWindow) })}</option>
             {contextWindowOptions(modelWindow, outputTokens).map((cap) => <option value={cap} key={cap}>{contextWindowLabel(cap)}</option>)}
-          </select></label>
-          <small>Applies to new sessions.</small>
-        </details>
-        <ResourceChoices legend={`Packages for ${profile.name}`} name="packages" values={packages} selected={profile.default_packages} disabled={inheritedPackages} labelPrefix={`${profile.name} package`} />
-        <fieldset><legend>Skills for {profile.name}</legend><div className="profile-skills">{skills.map((skill) => {
+          </select> })}</label>
+          <small>{t("settings.applies_to_new_sessions")}</small>
+        </fieldset>
+        <fieldset className="profile-context profile-limits">
+          <legend>{t("settings.execution_limits")}</legend>
+          <p>{t("settings.limits_apply_to_this_profile_with_every_provider")}</p>
+          <label>{tr("settings.maximum_attempts_for", { label: label, value: <input name="max_attempts" type="number" min="1" step="1" placeholder={t("settings.inherit")} defaultValue={profile.execution_policy?.max_attempts ?? ''} /> })}</label>
+          <label>{tr("settings.maximum_escalations_for", { label: label, value: <input name="max_escalations" type="number" min="0" step="1" placeholder={t("settings.inherit")} defaultValue={profile.execution_policy?.max_escalations ?? ''} /> })}</label>
+          <label>{tr("settings.maximum_tool_calls_for", { label: label, value: <input name="max_tool_calls" type="number" min="1" step="1" placeholder={t("settings.inherit")} defaultValue={profile.execution_policy?.max_tool_calls ?? ''} /> })}</label>
+          <label>{tr("settings.cost_cap_usd_for", { label: label, value: <input name="max_cost_usd" type="number" min="0" step="any" placeholder={t("settings.no_cap")} defaultValue={profile.execution_policy?.max_cost_usd ?? ''} /> })}</label>
+          <small>{profile.execution_policy?.max_cost_usd ? t("settings.per_job", { max_cost_usd: profile.execution_policy.max_cost_usd }) : t("settings.no_monetary_cap")}</small>
+          <small>{t("settings.the_cost_cap_applies_per_job_requires_known")}</small>
+        </fieldset>
+        <ResourceChoices legend={t("settings.packages_for", { name: profile.name })} name="packages" values={packages} selected={profile.default_packages} disabled={inheritedPackages} labelPrefix={`${profile.name} package`} />
+        <fieldset><legend>{tr("settings.skills_for", { name: profile.name })}</legend><div className="profile-skills">{skills.map((skill) => {
           const required = profile.required_skills.includes(skill.name)
           const inherited = inheritedSkills.includes(skill.name)
-          return <label key={skill.name}><input aria-label={`${profile.name} skill ${skill.name}`} name="skills" value={skill.name} type="checkbox" defaultChecked={required || inherited || profile.default_skills.includes(skill.name)} disabled={required || inherited} />{skill.name}{required && <small>core</small>}{inherited && <small>default</small>}</label>
+          return <label key={skill.name}><input aria-label={t("settings.skill", { name: profile.name, name1: skill.name })} name="skills" value={skill.name} type="checkbox" defaultChecked={required || inherited || profile.default_skills.includes(skill.name)} disabled={required || inherited} />{skill.name}{required && <small>{t("settings.core")}</small>}{inherited && <small>{t("settings.default_2")}</small>}</label>
         })}</div></fieldset>
         </div>
-        <div className="profile-save"><button type="submit">Save {profile.name}</button>{saved === profile.name && <span role="status" aria-label={`${profile.name} saved`}>Saved ✓</span>}</div>
+        <div className="profile-save"><button type="submit">{tr("settings.save", { label: label })}</button>{saved === profile.name && <span role="status" aria-label={t("settings.saved_2", { label: label })}>{t("settings.saved")}</span>}</div>
       </form>
     })}</div>
   </section>
@@ -369,7 +464,7 @@ function ProviderDialog({ close, create }: {
   const [requiresKey, setRequiresKey] = useState(false)
   const [showKey, setShowKey] = useState(false)
   return <div className="modal-backdrop"><section className="modal-panel provider-dialog" role="dialog" aria-modal="true" aria-labelledby="provider-title">
-    <header><div><span>OPENAI COMPATIBLE</span><h2 id="provider-title">Add model provider</h2></div><button className="close" onClick={close} aria-label="Close provider form">×</button></header>
+    <header><div><span>{t("settings.openai_compatible")}</span><h2 id="provider-title">{t("settings.add_model_provider")}</h2></div><button className="close" onClick={close} aria-label={t("settings.close_provider_form")}>{t("app.message")}</button></header>
     <form onSubmit={(event: FormEvent<HTMLFormElement>) => {
       event.preventDefault()
       const data = new FormData(event.currentTarget)
@@ -380,12 +475,12 @@ function ProviderDialog({ close, create }: {
         ...(requiresKey ? { api_key: String(data.get('api_key')) } : {}),
       })
     }}>
-      <label>Name<input name="name" required autoFocus placeholder="Local OMLX" /></label>
-      <label>Pi provider ID<input name="slug" required pattern="[a-z][a-z0-9-]*" placeholder="omlx" /></label>
-      <label>Base URL<input name="base_url" type="url" required placeholder="http://127.0.0.1:11435/v1" /></label>
-      <label className="provider-auth"><input type="checkbox" checked={requiresKey} onChange={(event) => setRequiresKey(event.target.checked)} />Requires API key</label>
-      {requiresKey && <label>API key<span className="secret-field"><input name="api_key" type={showKey ? 'text' : 'password'} required autoComplete="new-password" /><button type="button" onClick={() => setShowKey((value) => !value)}>{showKey ? 'Hide' : 'Show'} API key</button></span></label>}
-      <footer><button type="button" onClick={close}>Cancel</button><button className="primary" type="submit">Add provider</button></footer>
+      <label>{tr("app.name", { value: <input name="name" required autoFocus placeholder={t("settings.local_omlx")} /> })}</label>
+      <label>{tr("settings.pi_provider_id", { value: <input name="slug" required pattern="[a-z][a-z0-9-]*" placeholder={t("settings.omlx")} /> })}</label>
+      <label>{tr("settings.base_url", { value: <input name="base_url" type="url" required placeholder={t("settings.http_127_0_0_1_11435_v1")} /> })}</label>
+      <label className="provider-auth">{tr("settings.requires_api_key", { value: <input type="checkbox" checked={requiresKey} onChange={(event) => setRequiresKey(event.target.checked)} /> })}</label>
+      {requiresKey && <label>{tr("settings.api_key_2", { value: <span className="secret-field"><input name="api_key" type={showKey ? 'text' : 'password'} required autoComplete="new-password" /><button type="button" onClick={() => setShowKey((value) => !value)}>{tr("settings.api_key", { value: showKey ? t("settings.hide") : t("settings.show") })}</button></span> })}</label>}
+      <footer><button type="button" onClick={close}>{t("app.cancel")}</button><button className="primary" type="submit">{t("settings.add_provider")}</button></footer>
     </form>
   </section></div>
 }
@@ -395,15 +490,15 @@ function PackageDialog({ close, create }: {
   create: (input: { source: string; is_default: boolean }) => Promise<void>
 }) {
   return <div className="modal-backdrop"><section className="modal-panel provider-dialog" role="dialog" aria-modal="true" aria-labelledby="package-title">
-    <header><div><span>PI PACKAGE</span><h2 id="package-title">Add package</h2></div><button className="close" onClick={close} aria-label="Close package form">×</button></header>
+    <header><div><span>{t("settings.pi_package")}</span><h2 id="package-title">{t("settings.add_package")}</h2></div><button className="close" onClick={close} aria-label={t("settings.close_package_form")}>{t("app.message")}</button></header>
     <form onSubmit={(event: FormEvent<HTMLFormElement>) => {
       event.preventDefault()
       const data = new FormData(event.currentTarget)
       void create({ source: String(data.get('source')), is_default: data.get('default') === 'on' })
     }}>
-      <label>Package source<input name="source" required autoFocus placeholder="npm:package or git:github.com/owner/repo" /></label>
-      <label className="provider-auth"><input name="default" type="checkbox" defaultChecked />Load in every Pi profile</label>
-      <footer><button type="button" onClick={close}>Cancel</button><button className="primary" type="submit">Install package</button></footer>
+      <label>{tr("settings.package_source", { value: <input name="source" required autoFocus placeholder={t("settings.npm_package_or_git_github_com_owner_repo")} /> })}</label>
+      <label className="provider-auth">{tr("settings.load_in_every_pi_profile", { value: <input name="default" type="checkbox" defaultChecked /> })}</label>
+      <footer><button type="button" onClick={close}>{t("app.cancel")}</button><button className="primary" type="submit">{t("settings.install_package")}</button></footer>
     </form>
   </section></div>
 }
@@ -413,7 +508,7 @@ function optionalNumber(value: FormDataEntryValue | null): number | null {
 }
 
 function formatTokens(value: number | null): string {
-  return value == null ? 'Unknown' : value.toLocaleString()
+  return value == null ? 'Unknown' : value.toLocaleString(getLocale())
 }
 
 function contextWindowLabel(value: number | null): string {

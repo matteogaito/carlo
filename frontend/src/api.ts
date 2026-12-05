@@ -1,3 +1,4 @@
+import { t, errorMessage } from './i18n'
 export type TaskStatus = 'NOT_READY' | 'READY' | 'IN_PROGRESS' | 'TEST' | 'DONE' | 'FAILED'
 
 export interface User {
@@ -88,6 +89,8 @@ export interface AgentExecution {
   model: string
   recorded_at?: string
   session_id?: string
+  configuration_id?: string | null
+  configuration?: Record<string, unknown>
 }
 
 export interface Task {
@@ -116,6 +119,26 @@ export interface Task {
   delete_allowed?: boolean
   agent_execution?: AgentExecution | null
   agent_history?: AgentExecution[]
+  agent_metrics?: {
+    jobs: number
+    completed: number
+    failed: number
+    verified: number
+    validation_failed: number
+    duration_seconds: number
+    by_profile: {
+      profile: string
+      model_provider: string
+      model: string
+      jobs: number
+      completed: number
+      failed: number
+      verified: number
+      validation_failed: number
+      retries: number
+      duration_seconds: number
+    }[]
+  }
   used_skills?: string[]
   skill_revisions?: Record<string, string[]>
   loaded_packages?: Record<string, string[]>
@@ -129,6 +152,8 @@ export interface Task {
     created_at: string
   }[]
   validations?: {
+    id?: number
+    attempt?: number | null
     command: string
     exit_code: number | null
     classification: string
@@ -152,6 +177,8 @@ export interface Task {
     priced_calls: number
     unpriced_calls: number
     recovered_calls?: number
+    subscription_calls?: number
+    cost_sources?: string[]
     cost_usd: string | null
     currency: string
     started_at: string | null
@@ -159,7 +186,33 @@ export interface Task {
     output_tokens: number
     cache_read_tokens: number
     cache_write_tokens: number
-    by_model: { model_provider: string | null; model: string | null; profile: string; calls: number; priced_calls: number; cost_usd: string | null }[]
+    cache_write_1h_tokens?: number
+    by_task?: {
+      task_id: string
+      title: string
+      is_parent: boolean
+      superseded: boolean
+      calls: number
+      cost_usd: string | null
+      priced_calls: number
+      unpriced_calls: number
+      subscription_calls: number
+    }[]
+    by_model: {
+      model_provider: string | null
+      model: string | null
+      profile: string
+      calls: number
+      priced_calls: number
+      subscription_calls?: number
+      cost_usd: string | null
+      cost_sources?: string[]
+      input_tokens?: number
+      output_tokens?: number
+      cache_read_tokens?: number
+      cache_write_tokens?: number
+      cache_write_1h_tokens?: number
+    }[]
   }
 }
 
@@ -318,7 +371,7 @@ export interface ModelProvider {
   id: number
   name: string
   slug: string
-  kind: 'openai-compatible'
+  kind: 'openai-compatible' | 'pi-subscription'
   base_url: string
   credential_configured: boolean
   credential_hint: string | null
@@ -327,6 +380,15 @@ export interface ModelProvider {
   last_refresh_status: string
   last_refresh_error: string | null
   active: boolean
+}
+
+export interface SubscriptionLogin {
+  id: string
+  status: 'starting' | 'waiting' | 'connected' | 'failed' | 'cancelled'
+  user_code: string | null
+  verification_uri: string | null
+  expires_in: number
+  message: string | null
 }
 
 export interface AvailableModel {
@@ -364,6 +426,12 @@ export interface AgentProfileSettings {
   default_packages: string[]
   required_skills: string[]
   context_policy: Record<string, unknown>
+  execution_policy?: {
+    max_attempts?: number
+    max_escalations?: number
+    max_tool_calls?: number
+    max_cost_usd?: string
+  }
   context_limits?: {
     model_context_window: number
     context_window: number
@@ -418,6 +486,7 @@ export interface Api {
   reworkChat(taskId: string): Promise<Discovery>
   applyDiscoveryFix(id: number): Promise<Task>
   getTask(id: string): Promise<Task>
+  getValidationLog(taskId: string, validationId: number): Promise<{ content: string; tail_bytes: number }>
   deleteTask(id: string): Promise<void>
   createProject(input: Pick<Project, 'name' | 'key' | 'repository_path'>): Promise<Project>
   createTask(input: Pick<Task, 'project_id' | 'title' | 'goal'> & { prompt_filename?: string }): Promise<Task>
@@ -444,6 +513,10 @@ export interface Api {
   trustRunner(id: number, fingerprint: string): Promise<Runner>
   testRunner(id: number): Promise<Runner>
   listModelProviders(): Promise<ModelProvider[]>
+  startChatGPTLogin(): Promise<SubscriptionLogin>
+  getChatGPTLogin(id: string): Promise<SubscriptionLogin>
+  cancelChatGPTLogin(id: string): Promise<void>
+  disconnectChatGPT(): Promise<void>
   createModelProvider(input: { name: string; slug: string; base_url: string; api_key?: string }): Promise<ModelProvider>
   updateModelProvider(id: number, input: Partial<ModelProvider> & { api_key?: string }): Promise<ModelProvider>
   deleteModelProvider(id: number): Promise<void>
@@ -471,12 +544,18 @@ async function request<T>(path: string, init?: RequestInit, requireAuthenticatio
   const response = await fetch(path, {
     credentials: 'same-origin',
     ...init,
-    headers: { 'Content-Type': 'application/json', ...init?.headers },
+    headers: { ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }), ...init?.headers },
+  }).catch((cause: unknown) => {
+    if (cause instanceof Error && cause.name === 'AbortError') throw cause
+    throw new Error(t("api.connessione_a_carlo_non_riuscita_controlla_la_rete"), { cause })
   })
   if (!response.ok) {
     if (response.status === 401 && requireAuthentication) throw new AuthenticationRequired()
     const detail = await response.json().catch(() => ({ detail: response.statusText }))
-    throw new Error(detail.detail || `Request failed (${response.status})`)
+    const failure = detail.detail
+    throw new Error(failure && typeof failure === 'object' && typeof failure.code === 'string'
+      ? t(failure.code, failure.params || {})
+      : typeof failure === 'string' ? errorMessage(failure) : t("api.request_failed", { status: response.status }))
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
@@ -501,24 +580,12 @@ export const httpApi: Api = {
     const body = new FormData()
     body.append('content', content)
     files.forEach((file) => body.append('files', file))
-    const response = await fetch(`/api/discoveries/${id}/messages/attachments`, { method: 'POST', body, credentials: 'same-origin' })
-    if (!response.ok) {
-      if (response.status === 401) throw new AuthenticationRequired()
-      const detail = await response.json().catch(() => ({ detail: response.statusText }))
-      throw new Error(detail.detail || `Upload failed (${response.status})`)
-    }
-    return response.json() as Promise<Discovery>
+    return request<Discovery>(`/api/discoveries/${id}/messages/attachments`, { method: 'POST', body })
   },
   uploadDiscoveryScreenshot: async (id, file) => {
     const body = new FormData()
     body.append('file', file)
-    const response = await fetch(`/api/discoveries/${id}/screenshots`, { method: 'POST', body, credentials: 'same-origin' })
-    if (!response.ok) {
-      if (response.status === 401) throw new AuthenticationRequired()
-      const detail = await response.json().catch(() => ({ detail: response.statusText }))
-      throw new Error(detail.detail || `Upload failed (${response.status})`)
-    }
-    return response.json() as Promise<Discovery>
+    return request<Discovery>(`/api/discoveries/${id}/screenshots`, { method: 'POST', body })
   },
   stopDiscovery: (id) => request(`/api/discoveries/${id}/stop`, { method: 'POST' }),
   closeDiscovery: (id) => request(`/api/discoveries/${id}/close`, { method: 'POST' }),
@@ -527,6 +594,7 @@ export const httpApi: Api = {
   reworkChat: (taskId) => request(`/api/tasks/${taskId}/rework-chat`, { method: 'POST' }),
   applyDiscoveryFix: (id) => request(`/api/discoveries/${id}/apply-fix`, { method: 'POST' }),
   getTask: (id) => request(`/api/tasks/${id}`),
+  getValidationLog: (taskId, validationId) => request(`/api/tasks/${taskId}/validations/${validationId}/log`),
   deleteTask: (id) => request(`/api/tasks/${id}`, { method: 'DELETE' }),
   createProject: (input) => request('/api/projects', { method: 'POST', body: JSON.stringify(input) }),
   createTask: (input) => request('/api/tasks', { method: 'POST', body: JSON.stringify(input) }),
@@ -561,6 +629,10 @@ export const httpApi: Api = {
   }),
   testRunner: (id) => request(`/api/runners/${id}/test`, { method: 'POST' }),
   listModelProviders: () => request('/api/settings/model-providers'),
+  startChatGPTLogin: () => request('/api/settings/chatgpt/login', { method: 'POST' }),
+  getChatGPTLogin: id => request(`/api/settings/chatgpt/login/${encodeURIComponent(id)}`),
+  cancelChatGPTLogin: id => request(`/api/settings/chatgpt/login/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  disconnectChatGPT: () => request('/api/settings/chatgpt', { method: 'DELETE' }),
   createModelProvider: (input) => request('/api/settings/model-providers', {
     method: 'POST', body: JSON.stringify(input),
   }),
@@ -603,16 +675,16 @@ export const httpApi: Api = {
   events(onEvent, onStatus, onAuthenticationRequired) {
     let closed = false
     let socket: WebSocket | undefined
-    let sequence = 0
+    let sequence: number | undefined
     let retry: number | undefined
     const connect = () => {
       const protocol = location.protocol === 'https:' ? 'wss' : 'ws'
-      socket = new WebSocket(`${protocol}://${location.host}/api/ws?after=${sequence}`)
+      socket = new WebSocket(`${protocol}://${location.host}/api/ws${sequence === undefined ? '' : `?after=${sequence}`}`)
       socket.onopen = () => onStatus?.(true)
       socket.onmessage = (message) => {
         const event = JSON.parse(message.data) as Event
         sequence = event.sequence
-        onEvent(event)
+        if (event.type !== 'connection.ready') onEvent(event)
       }
       socket.onclose = (event) => {
         onStatus?.(false)
