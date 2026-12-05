@@ -7,23 +7,98 @@ import shlex
 import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
+from decimal import Decimal
+from time import monotonic
+from uuid import uuid4
+import hashlib
 from pathlib import Path
 from typing import Any, Protocol
 
 from .maintenance import pi_process_lock
 from .execution_telemetry import ToolBudgetExceeded
 from .model_usage import model_usage_event
-from .agent_activity import agent_selection
+from .agent_activity import agent_selection, execution_configuration
 
 PI_JSON_EVENT_LIMIT = 4 * 1024 * 1024
 PI_RPC_JSON_EVENT_LIMIT = 8 * 1024 * 1024
 PI_RPC_STDERR_LIMIT = 64 * 1024
 GIT_REVISION = re.compile(r"[0-9a-f]{40}\Z")
 logger = logging.getLogger("carlo.provider")
+PROJECT_DELIVERY_PROMPT = Path(__file__).resolve().parents[2] / "prompts" / "project-delivery.md"
 
 
 class ProviderError(RuntimeError):
     pass
+
+
+class ExecutionBudgetExceeded(ProviderError):
+    pass
+
+
+class _JobTelemetry:
+    def __init__(self, profile: Any, session_id: str, *, retry: bool = False):
+        self.profile, self.session_id = profile, session_id
+        self.started = monotonic()
+        self.job_id = uuid4().hex
+        self.retry = retry
+        self.selection = agent_selection(profile, session_id)
+        self.calls: set[str] = set()
+        self.cost = Decimal(0)
+        self.unknown_cost = False
+        self.tool_calls = 0
+        self.tokens = {name: 0 for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")}
+
+    def observe(self, event: dict) -> None:
+        if event.get("type") == "agent.selected":
+            self.selection = event["payload"]
+            event["payload"]["job_id"] = self.job_id
+        if event.get("type") == "tool_execution_start":
+            self.tool_calls += 1
+        if event.get("type") != "model.usage":
+            return
+        usage = event["payload"]
+        usage["job_id"] = self.job_id
+        key = usage["usage_key"]
+        if key in self.calls:
+            return
+        self.calls.add(key)
+        for name in self.tokens:
+            self.tokens[name] += usage.get(name, 0)
+        if usage.get("cost_source") == "subscription":
+            return
+        if usage.get("cost_usd") is None:
+            self.unknown_cost = True
+        else:
+            self.cost += Decimal(usage["cost_usd"])
+
+    def preflight(self) -> None:
+        if self.profile.execution_policy.get("max_cost_usd") is not None:
+            model = self.profile.resolved_model
+            if model is None or (model.pricing is None and model.billing_mode != "subscription"):
+                raise ExecutionBudgetExceeded("profile cost budget requires known model rates before execution")
+
+    def check_budget(self) -> None:
+        tool_cap = self.profile.execution_policy.get("max_tool_calls")
+        if tool_cap is not None and self.tool_calls > tool_cap:
+            raise ExecutionBudgetExceeded(f"profile tool-call budget reached ({tool_cap})")
+        cap = self.profile.execution_policy.get("max_cost_usd")
+        if cap is None:
+            return
+        if self.unknown_cost:
+            raise ExecutionBudgetExceeded("cost budget cannot be enforced: this response has unknown cost")
+        if self.cost >= Decimal(str(cap)):
+            raise ExecutionBudgetExceeded(f"profile cost budget reached ({cap} USD)")
+
+    def result(self, outcome: str, error: BaseException | None = None) -> dict:
+        evidence = {key: value for key, value in self.selection.items() if key != "configuration"}
+        evidence.update(job_id=self.job_id, outcome=outcome, retry=self.retry,
+                        duration_seconds=round(monotonic() - self.started, 3),
+                        model_calls=len(self.calls), cost_usd=None if self.unknown_cost or not self.calls and outcome == "failed" else str(self.cost), **self.tokens)
+        if error is not None:
+            evidence["error_type"] = type(error).__name__
+            if isinstance(error, ExecutionBudgetExceeded):
+                evidence["reason"] = str(error)
+        return {"type": "agent.execution_completed" if outcome == "completed" else "agent.execution_failed", "payload": evidence}
 
 
 class ContextLimitError(ProviderError):
@@ -59,6 +134,9 @@ class ResolvedModel:
     sampling_params: dict[str, Any] | None = None
     pricing: dict[str, Any] | None = None
     pricing_source: str | None = None
+    billing_mode: str = "api"
+    auth_connection: str | None = None
+    credential_path: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +159,9 @@ class AgentProfile:
     resolved_model: ResolvedModel | None = None
     packages: tuple[ResolvedPiPackage | str, ...] = ()
     profile_id: int | None = None
+    permissions: dict[str, Any] = field(default_factory=dict)
+    context_policy: dict[str, Any] = field(default_factory=dict)
+    execution_policy: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,9 +279,10 @@ class PiProvider:
         if self.status(session_id) == "running":
             raise ProviderError(f"session is already running: {session_id}")
         self.session_dir.mkdir(parents=True, exist_ok=True)
-        package_paths, external_skills, _ = self._resource_snapshot()
+        package_paths, external_skills, resource_revisions = self._resource_snapshot()
+        configuration = self._execution_configuration(profile, external_skills, resource_revisions)
         model, runtime_environment, runtime_packages = self._runtime(
-            profile, session_id, cwd, sandbox_read_paths, external_skills
+            profile, session_id, cwd, sandbox_read_paths, external_skills, configuration
         )
         self._require_sandbox_rg(runtime_packages)
         command = [
@@ -214,8 +296,11 @@ class PiProvider:
             session_id,
             "--session-dir",
             str(self.session_dir),
-            *self._profile_arguments(profile, model, external_skills),
+            *self._profile_arguments(profile, model, external_skills, delivery_policy=configuration["project_delivery_policy"]),
         ]
+        tool_cap = profile.execution_policy.get("max_tool_calls")
+        if tool_cap is not None:
+            command.extend(("--extension", str(Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs")))
         for extension in extensions:
             command.extend(("--extension", str(extension)))
         if self.debug:
@@ -237,6 +322,7 @@ class PiProvider:
                     **os.environ,
                     **(environment or {}),
                     **runtime_environment,
+                    **({"CARLO_MAX_TOOL_CALLS": str(tool_cap)} if tool_cap is not None else {}),
                 },
             )
         self._processes[session_id] = process
@@ -244,10 +330,42 @@ class PiProvider:
             session_id,
             process,
             lambda: self._processes.pop(session_id, None),
-            profile,
+            profile, configuration,
         )
 
     async def run(
+        self, profile: AgentProfile, instruction: str, cwd: str, session_id: str,
+        on_event: AgentEventHandler | None = None, *, max_tool_calls: int | None = None,
+        request_diagnostics: bool = False, retry: bool = False,
+    ) -> AgentResult:
+        job = _JobTelemetry(profile, session_id, retry=retry)
+        policy_limit = profile.execution_policy.get("max_tool_calls")
+        if policy_limit is not None:
+            max_tool_calls = min(max_tool_calls, policy_limit) if max_tool_calls is not None else policy_limit
+
+        async def publish(event: dict) -> None:
+            job.observe(event)
+            if on_event:
+                await on_event(event)
+            if event.get("type") != "model.usage":
+                job.check_budget()
+
+        try:
+            job.preflight()
+            result = await self._run(profile, instruction, cwd, session_id, publish,
+                                     max_tool_calls=max_tool_calls, request_diagnostics=request_diagnostics)
+        except BaseException as error:
+            if on_event:
+                try:
+                    await on_event(job.result("failed", error))
+                except Exception:
+                    logger.exception("Could not persist failed job evidence session=%s", session_id)
+            raise
+        if on_event:
+            await on_event(job.result("completed"))
+        return result
+
+    async def _run(
         self,
         profile: AgentProfile,
         instruction: str,
@@ -261,8 +379,9 @@ class PiProvider:
         cwd = self._project_boundary(cwd)
         self.session_dir.mkdir(parents=True, exist_ok=True)
         package_paths, external_skills, resource_revisions = self._resource_snapshot()
+        configuration = self._execution_configuration(profile, external_skills, resource_revisions, max_tool_calls)
         model, runtime_environment, runtime_packages = self._runtime(
-            profile, session_id, cwd, external_skills=external_skills
+            profile, session_id, cwd, external_skills=external_skills, configuration=configuration
         )
         self._require_sandbox_rg(runtime_packages)
         base_command = [
@@ -278,7 +397,7 @@ class PiProvider:
             "--session-dir",
             str(self.session_dir),
         ]
-        base_command.extend(self._profile_arguments(profile, model, external_skills))
+        base_command.extend(self._profile_arguments(profile, model, external_skills, delivery_policy=configuration["project_delivery_policy"]))
         base_command.extend(("--extension", str(Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs")))
         if max_tool_calls is not None:
             if max_tool_calls < 1:
@@ -294,7 +413,7 @@ class PiProvider:
 
         events: list[dict[str, Any]] = []
         if on_event:
-            await on_event({"type": "agent.selected", "payload": agent_selection(profile, session_id)})
+            await on_event({"type": "agent.selected", "payload": agent_selection(profile, session_id, configuration)})
         prompt = instruction
         tool_calls_consumed = 0
         for retry in range(2):
@@ -504,6 +623,24 @@ class PiProvider:
                     return
             await asyncio.sleep(0.25)
 
+    def _execution_configuration(self, profile: AgentProfile, external_skills: dict, revisions: dict,
+                                 max_tool_calls: int | None = None) -> dict:
+        if max_tool_calls is None:
+            max_tool_calls = profile.execution_policy.get("max_tool_calls")
+        skill_revisions = {}
+        for skill in profile.skills:
+            path = external_skills.get(skill) or (Path(skill) if Path(skill).is_absolute() else self.skill_root / skill)
+            instruction = path / "SKILL.md"
+            if instruction.is_file():
+                skill_revisions[skill] = hashlib.sha256(instruction.read_bytes()).hexdigest()
+        configuration = execution_configuration(profile, resource_revisions=revisions, skill_revisions=skill_revisions,
+                                                limits={"max_tool_calls": max_tool_calls,
+                                                        "max_cost_usd": profile.execution_policy.get("max_cost_usd")})
+        executable = shutil.which(self.executable)
+        configuration["runtime_executable"] = str(Path(executable).resolve()) if executable else self.executable
+        configuration["project_delivery_policy"] = PROJECT_DELIVERY_PROMPT.read_text()
+        return configuration
+
     def _runtime(
         self,
         profile: AgentProfile,
@@ -511,9 +648,14 @@ class PiProvider:
         cwd: str,
         read_paths: tuple[Path, ...] = (),
         external_skills: dict[str, Path] | None = None,
+        configuration: dict | None = None,
     ) -> tuple[str | None, dict[str, str], tuple[ResolvedPiPackage | str, ...]]:
-        if not profile.resolved_model or not self.runtime_builder:
+        if not profile.resolved_model:
+            if profile.profile_id is not None or self.runtime_builder is not None:
+                raise ProviderError("catalog profile has no resolved execution configuration")
             return profile.model, {}, profile.packages
+        if self.runtime_builder is None:
+            raise ProviderError("managed profile requires a Pi runtime snapshot builder")
         skill_paths = tuple(
             resolved
             for skill in profile.skills
@@ -522,17 +664,21 @@ class PiProvider:
                 or self.skill_root / skill
             ).is_dir()
         )
-        snapshot = self.runtime_builder.materialize(
-            session_id,
-            profile.resolved_model,
-            tuple(
-                package
-                for package in profile.packages
-                if isinstance(package, ResolvedPiPackage)
-            ),
-            project=Path(cwd),
-            read_paths=(*read_paths, *skill_paths),
-        )
+        try:
+            snapshot = self.runtime_builder.materialize(
+                session_id,
+                profile.resolved_model,
+                tuple(
+                    package
+                    for package in profile.packages
+                    if isinstance(package, ResolvedPiPackage)
+                ),
+                project=Path(cwd),
+                read_paths=(*read_paths, *skill_paths),
+                execution_configuration=configuration if configuration is not None else self._execution_configuration(profile, external_skills or {}, {}),
+            )
+        except ValueError as error:
+            raise ProviderError(str(error)) from error
         return snapshot.model_pattern, {
             **snapshot.environment,
             "PI_CODING_AGENT_DIR": str(snapshot.agent_dir),
@@ -590,8 +736,10 @@ class PiProvider:
         profile: AgentProfile,
         model: str | None = None,
         external_skills: dict[str, Path] | None = None,
+        *,
+        delivery_policy: str | None = None,
     ) -> list[str]:
-        arguments: list[str] = []
+        arguments: list[str] = ["--append-system-prompt", delivery_policy if delivery_policy is not None else PROJECT_DELIVERY_PROMPT.read_text()]
         selected_model = model if model is not None else profile.model
         if selected_model:
             arguments.extend(("--model", selected_model))
@@ -600,6 +748,8 @@ class PiProvider:
         tools = tuple(tool for tool in profile.tools if tool not in {"grep", "find", "ls"})
         if tools:
             arguments.extend(("--tools", ",".join(tools)))
+        elif profile.permissions.get("tools") == []:
+            arguments.append("--no-tools")
         for skill in profile.skills:
             path = Path(skill)
             bundled = self.skill_root / skill
@@ -708,6 +858,7 @@ class PiRpcSession:
         process: asyncio.subprocess.Process,
         on_close: Callable[[], None],
         profile: AgentProfile | None = None,
+        configuration: dict | None = None,
     ) -> None:
         if process.stdin is None or process.stdout is None or process.stderr is None:
             raise ProviderError("Pi RPC pipes are unavailable")
@@ -718,6 +869,8 @@ class PiRpcSession:
         self.stderr = process.stderr
         self.on_close = on_close
         self.profile = profile
+        self.configuration = configuration
+        self.last_job_event: dict | None = None
         self._request = 0
         self._responses: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._events: asyncio.Queue[ConversationEvent | Exception] = asyncio.Queue()
@@ -730,9 +883,37 @@ class PiRpcSession:
     async def prompt(
         self, message: str, *, images: tuple[dict[str, str], ...] = ()
     ) -> AsyncIterator[ConversationEvent]:
+        if self.profile is None:
+            async for event in self._prompt(message, images=images):
+                yield event
+            return
+        job = _JobTelemetry(self.profile, self.session_id)
+        self.last_job_event = None
+        try:
+            job.preflight()
+            async for event in self._prompt(message, images=images):
+                job.observe({"type": event.type, "payload": event.payload})
+                yield event
+                if event.type != "model.usage":
+                    job.check_budget()
+        except BaseException as error:
+            self.last_job_event = job.result("failed", error)
+            if isinstance(error, ExecutionBudgetExceeded):
+                await self.abort()
+            if not isinstance(error, (GeneratorExit, asyncio.CancelledError)):
+                outcome = self.last_job_event
+                yield ConversationEvent(outcome["type"], outcome["payload"])
+            raise
+        outcome = job.result("completed")
+        yield ConversationEvent(outcome["type"], outcome["payload"])
+
+    async def _prompt(
+        self, message: str, *, images: tuple[dict[str, str], ...] = ()
+    ) -> AsyncIterator[ConversationEvent]:
+        budget_markers = self._stderr.count(b"CARLO_TOOL_BUDGET_EXCEEDED")
         await self._command("prompt", message=message, images=images or None)
         if self.profile is not None:
-            yield ConversationEvent("agent.selected", agent_selection(self.profile, self.session_id))
+            yield ConversationEvent("agent.selected", agent_selection(self.profile, self.session_id, self.configuration))
         while True:
             event = await self._events.get()
             if isinstance(event, Exception):
@@ -742,7 +923,14 @@ class PiRpcSession:
                 if usage is not None:
                     yield ConversationEvent("model.usage", usage["payload"])
             yield event
+            message = event.payload.get("message")
+            if event.type == "message_end" and isinstance(message, dict) and message.get("role") == "assistant" and message.get("stopReason") == "error":
+                raise ProviderError(str(message.get("errorMessage") or "Pi model response failed"))
             if event.type == "agent_end":
+                if self.profile and self.profile.execution_policy.get("max_tool_calls") is not None:
+                    await self._command("get_state")
+                    if self._stderr.count(b"CARLO_TOOL_BUDGET_EXCEEDED") > budget_markers:
+                        raise ExecutionBudgetExceeded("profile tool-call budget reached in Pi")
                 return
 
     async def abort(self) -> None:

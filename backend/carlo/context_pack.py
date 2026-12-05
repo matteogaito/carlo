@@ -25,7 +25,6 @@ def build_context_pack(
     *,
     max_tokens: int,
     brief: str = "",
-    allow_missing_edits: bool = False,
 ) -> str:
     """Validate the work contract and paths without reading or parsing source."""
     if max_tokens < 1:
@@ -43,6 +42,7 @@ def build_context_pack(
     parts = ([f"Parent Brief:\n{brief}"] if brief else []) + [
         "This work package is already human-approved. Implement it now; do not brainstorm, propose another design, or wait for approval.",
         "Read the current source using your tools before changing it. Inspect relevant callers and tests yourself; source code is not embedded in this handoff.",
+        "Check path existence and file or directory types with your tools; the planner's paths are hints, not filesystem assertions by Carlo.",
         "Symbols and line ranges below are planner hints to verify against the current checkout, not source extracted or validated by Carlo.",
         "The file list guides implementation; it is not a blocking edit boundary. Change other project files when needed for the goal and explain why. Carlo records scope divergences as warnings on the parent task.",
         f"Objective: {item.objective}",
@@ -63,11 +63,6 @@ def build_context_pack(
         path = (root / entry.path).resolve()
         if not path.is_relative_to(root):
             raise ContextPackError(f"file is outside the project: {entry.path}")
-        if not path.exists():
-            if entry.mode != "create" and not (allow_missing_edits and entry.mode == "edit"):
-                raise ContextPackError(f"file is missing: {entry.path}")
-        elif not path.is_file():
-            raise ContextPackError(f"not a regular file: {entry.path}")
         parts.append(f"File: {entry.path} ({entry.mode}; reason: {entry.reason})")
         if entry.symbols:
             parts.append(f"Symbols to inspect: {', '.join(entry.symbols)}")

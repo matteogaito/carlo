@@ -35,9 +35,11 @@ from starlette.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
 from .auth import InvalidCredentials, LoginThrottled, login, resolve_session, revoke_session
+from .subscription_auth import SubscriptionAuth, SubscriptionAuthError, KIND as SUBSCRIPTION_KIND, SLUG as SUBSCRIPTION_SLUG
 from .actions import ActionConfigError, load_catalog, preflight
 from .config import Settings
-from .agent_activity import record_agent_selection
+from .execution_policy import normalize_execution_policy
+from .agent_activity import record_agent_event, record_agent_selection, summarize_agent_executions
 from .model_usage import model_pricing, record_model_usage, recover_model_usage, summarize_model_usage
 from .model_providers import (
     CredentialCipher,
@@ -98,6 +100,7 @@ from .planning import (
     PlanningRequest,
     planning_instruction,
     proposal_source,
+    require_delivery,
 )
 
 
@@ -160,8 +163,14 @@ class ProfileUpdate(BaseModel):
     default_skills: list[str] | None = None
     default_packages: list[str] | None = None
     context_policy: dict[str, Any] | None = None
+    execution_policy: dict[str, Any] = Field(default_factory=dict)
     active: bool | None = None
     available_model_id: int | None = None
+
+    @field_validator("execution_policy", mode="before")
+    @classmethod
+    def execution_limits(cls, value: object) -> dict[str, Any]:
+        return normalize_execution_policy(value)
 
 
 class ModelProviderCreate(BaseModel):
@@ -413,6 +422,11 @@ async def approve_plan_revision(
 ) -> list[Task]:
     """Approve a stored plan and materialize its children for either entry route."""
     items = plan.metadata_json.get("implementation_tasks") or []
+    if task.parent_task_id is None:
+        try:
+            require_delivery(plan.metadata_json)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
     if task.parent_task_id is None and items:
         try:
             _require_feature_children(items)
@@ -485,6 +499,7 @@ def validate_task_proposal(proposal: dict[str, Any], state: dict[str, Any] | Non
             if not approved_plan.metadata.implementation_tasks:
                 raise ValueError("implementation_tasks must not be empty")
             _require_feature_children(approved_plan.metadata.implementation_tasks)
+            require_delivery(approved_plan.metadata.model_dump())
             return approved_plan, None
         metadata = dict(proposal.get("metadata") or {})
         metadata["implementation_tasks"] = _proposal_implementation_tasks(proposal, metadata)
@@ -498,6 +513,7 @@ def validate_task_proposal(proposal: dict[str, Any], state: dict[str, Any] | Non
         if not approved_plan.metadata.implementation_tasks:
             raise ValueError("implementation_tasks must not be empty")
         _require_feature_children(approved_plan.metadata.implementation_tasks)
+        require_delivery(approved_plan.metadata.model_dump())
         return approved_plan, None
     except ValueError as error:
         detail = (
@@ -679,6 +695,7 @@ def create_app(
     ssh_transport = ssh_transport or SshTransport(
         Path(settings.ssh_known_hosts), connect_timeout=settings.ssh_connect_timeout
     )
+    subscription_auth = SubscriptionAuth(session_factory, settings)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -695,9 +712,13 @@ def create_app(
                 app_origin=settings.app_origin,
             ).initialize_cursor()
         await record_startup(session_factory, settings.pi_executable)
-        yield
+        try:
+            yield
+        finally:
+            await subscription_auth.close()
 
     app = FastAPI(title="CARLO v3", lifespan=lifespan)
+    app.state.subscription_auth = subscription_auth
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:
@@ -1485,6 +1506,43 @@ def create_app(
         await session.commit()
         return _profile_view(profile, selected_model, runtime)
 
+    @api.get("/settings/chatgpt")
+    async def chatgpt_connection(session: AsyncSession = Depends(get_session)) -> dict:
+        provider = await session.scalar(select(ModelProvider).where(
+            ModelProvider.kind == SUBSCRIPTION_KIND, ModelProvider.slug == SUBSCRIPTION_SLUG,
+        ))
+        return {"connected": bool(provider and provider.active), "provider_id": provider.id if provider else None}
+
+    @api.post("/settings/chatgpt/login")
+    async def start_chatgpt_login(user: User = Depends(require_admin)) -> dict:
+        try:
+            return await subscription_auth.start(user.id)
+        except SubscriptionAuthError as error:
+            raise HTTPException(409, error.detail()) from error
+
+    @api.get("/settings/chatgpt/login/{login_id}")
+    async def chatgpt_login_status(login_id: str, user: User = Depends(require_admin)) -> dict:
+        try:
+            return subscription_auth.get(login_id, user.id).view()
+        except SubscriptionAuthError as error:
+            raise HTTPException(404, error.detail()) from error
+
+    @api.delete("/settings/chatgpt/login/{login_id}", status_code=204)
+    async def cancel_chatgpt_login(login_id: str, user: User = Depends(require_admin)) -> Response:
+        try:
+            await subscription_auth.cancel(login_id, user.id)
+        except SubscriptionAuthError as error:
+            raise HTTPException(404, error.detail()) from error
+        return Response(status_code=204)
+
+    @api.delete("/settings/chatgpt", status_code=204)
+    async def disconnect_chatgpt() -> Response:
+        try:
+            await subscription_auth.disconnect()
+        except SubscriptionAuthError as error:
+            raise HTTPException(502, error.detail()) from error
+        return Response(status_code=204)
+
     @api.get("/settings/model-providers")
     async def list_model_providers(
         session: AsyncSession = Depends(get_session),
@@ -1540,6 +1598,8 @@ def create_app(
         provider = await session.get(ModelProvider, provider_id)
         if provider is None:
             raise HTTPException(404, "model provider not found")
+        if provider.kind == SUBSCRIPTION_KIND:
+            raise HTTPException(422, "Subscription connections are managed through the ChatGPT connection controls")
         if "api_key" in payload.model_fields_set:
             if payload.api_key is None:
                 raise HTTPException(422, "api_key cannot be null")
@@ -1607,6 +1667,8 @@ def create_app(
         )
         if profile_reference:
             raise HTTPException(409, "model provider is still referenced")
+        if provider.kind == SUBSCRIPTION_KIND:
+            await subscription_auth.disconnect()
         await session.delete(provider)
         session.add(
             Event(
@@ -2103,7 +2165,8 @@ def create_app(
                 session.add_all([revision, Event(task=task, type="planning.completed", payload={"revision": 1})])
                 await approve_plan_revision(session, task, revision)
                 await session.execute(update(Event).where(
-                    Event.discovery_id == discovery.id, Event.type == "model.usage",
+                    Event.discovery_id == discovery.id,
+                    Event.type.in_(("model.usage", "agent.selected", "agent.execution_completed", "agent.execution_failed")),
                     Event.task_id.is_(None), Event.payload["proposal_id"].astext == proposal_id,
                 ).values(task_id=task.id))
                 proposal["created_task_id"] = task.id
@@ -2146,7 +2209,7 @@ def create_app(
         project = await session.get(Project, task.project_id)
         if project is None:
             raise HTTPException(404, "project not found")
-        profile = await _profile(session, "escalation")
+        profile = await _profile(session, "advisor")
         discovery = Discovery(
             project=project,
             task_id=task.id,
@@ -2333,6 +2396,23 @@ def create_app(
             session, await _task_or_404(session, task_id), detail=True
         )
 
+    @api.get("/tasks/{task_id}/validations/{validation_id}/log")
+    async def validation_log(
+        task_id: str, validation_id: int,
+        tail: int = Query(default=64000, ge=1, le=256000),
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        await _task_or_404(session, task_id)
+        run = await session.scalar(select(ValidationRun).where(
+            ValidationRun.id == validation_id, ValidationRun.task_id == task_id,
+        ))
+        if run is None:
+            raise HTTPException(404, "Validation not found")
+        content = _artifact_tail(run.artifact_path, Path(settings.artifact_root).resolve(), tail)
+        if content is None:
+            raise HTTPException(404, "Validation log unavailable")
+        return {"content": content, "tail_bytes": tail}
+
     @api.delete("/tasks/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def delete_task(
         task_id: str, session: AsyncSession = Depends(get_session)
@@ -2386,17 +2466,24 @@ def create_app(
         return [_event_view(event) for event in events]
 
     @app.websocket("/api/ws")
-    async def events_socket(websocket: WebSocket, after: int = 0) -> None:
+    async def events_socket(websocket: WebSocket, after: int | None = None) -> None:
         user = await resolve_session(
             session_factory, websocket.cookies.get(SESSION_COOKIE, "")
         )
         if user is None or user.role != "admin":
             await websocket.close(code=4401)
             return
-        await websocket.accept()
         sequence = after
+        if sequence is None:
+            async with session_factory() as session:
+                sequence = int(await session.scalar(select(func.coalesce(func.max(Event.sequence), 0))))
+        await websocket.accept()
+        # This is a server-push socket: receive detects disconnects even while idle.
+        disconnected = asyncio.create_task(websocket.receive())
         try:
-            while True:
+            if after is None:
+                await websocket.send_json({"type": "connection.ready", "sequence": sequence})
+            while not disconnected.done():
                 async with session_factory() as session:
                     events = (
                         await session.scalars(
@@ -2407,13 +2494,16 @@ def create_app(
                         )
                     ).all()
                 if not events:
-                    await asyncio.sleep(0.5)
+                    await asyncio.wait([disconnected], timeout=0.5)
                     continue
                 for event in events:
                     await websocket.send_json(_event_view(event))
                     sequence = event.sequence
         except WebSocketDisconnect:
             return
+        finally:
+            disconnected.cancel()
+            await asyncio.gather(disconnected, return_exceptions=True)
 
     async def continue_planning(
         task: Task, session: AsyncSession, instruction: str
@@ -2440,6 +2530,9 @@ def create_app(
                 return
             if provider_event.get("type") == "agent.selected":
                 await record_agent_selection(session, task.id, provider_event["payload"])
+                return
+            if provider_event.get("type") in {"agent.execution_completed", "agent.execution_failed"}:
+                await record_agent_event(session, task.id, provider_event)
                 return
             activity = _planning_activity(provider_event)
             if activity is None or (activity[0] == "planning.drafting" and drafting_announced):
@@ -3344,6 +3437,7 @@ def _profile_view(
         "default_packages": profile.default_packages,
         "required_skills": list(REQUIRED_PROFILE_SKILLS.get(profile.name, ())),
         "context_policy": profile.context_policy,
+        "execution_policy": profile.execution_policy or {},
         "active": profile.active,
         "available_model_id": profile.available_model_id,
         "context_limits": limits,
@@ -3397,9 +3491,9 @@ def _model_provider_view(provider: ModelProvider) -> dict[str, Any]:
         "slug": provider.slug,
         "kind": provider.kind,
         "base_url": provider.base_url,
-        "credential_configured": provider.credential_ciphertext is not None,
+        "credential_configured": provider.credential_ciphertext is not None or (provider.kind == SUBSCRIPTION_KIND and provider.active),
         "credential_hint": provider.credential_hint,
-        "compatibility": provider.compatibility,
+        "compatibility": {key: value for key, value in provider.compatibility.items() if key != "carlo_subscription"},
         "refresh_interval_minutes": provider.refresh_interval_minutes,
         "last_refresh_attempt_at": provider.last_refresh_attempt_at.isoformat()
         if provider.last_refresh_attempt_at
@@ -3595,7 +3689,7 @@ async def _task_view(
 
     measured_ids = [task.id]
     if task.parent_task_id is None:
-        measured_ids.extend((await session.scalars(select(Task.id).where(Task.parent_task_id == task.id))).all())
+        measured_ids.extend(child.id for child in all_children)
     metric_events = (
         await session.scalars(
             select(Event).where(
@@ -3605,9 +3699,10 @@ async def _task_view(
         )
     ).all()
     view["execution_summary"] = summarize_sessions([event.payload for event in metric_events])
-    usage_records = (await session.scalars(select(Event.payload).where(
+    usage_events = (await session.execute(select(Event.task_id, Event.payload).where(
         Event.task_id.in_(measured_ids), Event.type == "model.usage",
     ).order_by(Event.sequence))).all()
+    usage_records = [{**payload, "task_id": owner_id} for owner_id, payload in usage_events]
     unpriced = {
         (record.get("model_provider"), record.get("model"))
         for record in usage_records
@@ -3622,7 +3717,26 @@ async def _task_view(
         for provider, model in unpriced
         if provider in by_slug and isinstance(model, str)
     }
-    view["model_cost"] = summarize_model_usage(recover_model_usage(list(usage_records), rates))
+    recovered_usage = recover_model_usage(usage_records, rates)
+    view["model_cost"] = summarize_model_usage(recovered_usage)
+    if task.parent_task_id is None and all_children:
+        records_by_task = {owner_id: [] for owner_id in measured_ids}
+        seen = set()
+        for record in recovered_usage:
+            if record["usage_key"] not in seen:
+                seen.add(record["usage_key"])
+                records_by_task[record["task_id"]].append(record)
+        breakdown = []
+        for item in [task, *sorted(all_children, key=lambda child: child.sequence)]:
+            summary = summarize_model_usage(records_by_task[item.id])
+            breakdown.append({
+                "task_id": item.id, "title": item.title,
+                "is_parent": item.id == task.id, "superseded": item.superseded_at is not None,
+                **{name: summary[name] for name in (
+                    "calls", "cost_usd", "priced_calls", "unpriced_calls", "subscription_calls",
+                )},
+            })
+        view["model_cost"]["by_task"] = breakdown
     agent_events = (await session.scalars(select(Event).where(
         Event.task_id.in_(measured_ids), Event.type == "agent.selected",
     ).order_by(Event.sequence.desc()).limit(20))).all()
@@ -3631,6 +3745,21 @@ async def _task_view(
         for event in reversed(agent_events)
     ]
     view["agent_execution"] = view["agent_history"][-1] if agent_events else None
+    lifecycle_events = (await session.scalars(select(Event).where(
+        Event.task_id.in_(measured_ids),
+        Event.type.in_(("agent.execution_completed", "agent.execution_failed")),
+    ).order_by(Event.sequence))).all()
+    attempt_outcomes = {
+        (attempt.task_id, attempt.provider_session_id): attempt.outcome
+        for attempt in (await session.scalars(select(Attempt).where(
+            Attempt.task_id.in_(measured_ids), Attempt.provider_session_id.is_not(None),
+        ))).all()
+    }
+    view["agent_metrics"] = summarize_agent_executions([
+        {**event.payload, "task_id": event.task_id,
+         "validation_outcome": attempt_outcomes.get((event.task_id, event.payload.get("session_id")))}
+        for event in lifecycle_events
+    ])
     warning_events = (await session.scalars(select(Event).where(
         Event.task_id == task.id,
         Event.type.in_(("subtask.scope_warning", "execution.scope_warning")),
@@ -3718,6 +3847,8 @@ async def _task_view(
         ],
         validations=[
             {
+                "id": validation.id,
+                "attempt": next((attempt.number for attempt in attempts if attempt.id == validation.attempt_id), None),
                 "command": validation.command,
                 "exit_code": validation.exit_code,
                 "classification": validation.classification,

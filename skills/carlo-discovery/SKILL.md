@@ -33,6 +33,20 @@ Do not use memory as a substitute for the transcript. Correct stale state when l
 
 ## Task handoff
 
+Before proposing a feature, find its delivery procedure in the project's Markdown
+documentation (README, relevant docs, project instructions, or DELIVERY.md).
+Search and read relevant documents; a file named DELIVERY.md is not required.
+Establish what the user will receive, where, how it is produced and verified,
+and the required dependencies, credentials/signing and environment. If Markdown
+does not establish this, ask the user and record the missing decision in
+`unresolved_questions`; do not emit a ready task proposal or delegate this choice
+to implementation. Scripts help formulate a recommendation, not select a default.
+Reuse explicit answers already given in Discovery rather than asking again.
+Preserve explicit user answers in `decisions` and the candidate's `megaprompt`,
+with document evidence when available. Only after delivery is agreed may the
+canonical planner produce an implementation-ready plan. If that planner returns
+a question, resolve it in Discovery before creating the Task.
+
 When a concrete change emerges, identify distinct Tasks and ask only for missing high-impact information. Once sufficient:
 
 1. Identify the parent Task boundaries from the approved outcome and repository evidence. A proposal is one parent candidate. Multiple proposals are allowed only when their outcomes can be planned, implemented, and validated independently.

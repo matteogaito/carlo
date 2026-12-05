@@ -33,6 +33,19 @@ still apply.
 - Prefer the repository's existing build and test commands.
 - CARLO runs declared validation commands through `bash -o pipefail -c` in the project checkout. Quote paths and literal arguments, and preserve failing exit codes when composing checks.
 
+## User-facing language
+
+For user-facing software, reuse the project's localization system and keep UI
+messages in locale resources, not component or business-logic literals. Localize
+labels, placeholders, accessibility text, loading/empty/error states and
+confirmations together. Use stable keys, complete messages, named placeholders
+and locale-aware plural/date/number/currency formatting. Return stable error codes
+and safe parameters from services when the frontend owns the display language.
+Do not translate protocol identifiers, user content, source, logs or model names.
+When no localization policy exists, establish supported languages, initial-language
+detection and fallback in planning instead of choosing them silently. Validate
+catalog/placeholder parity and exercise language switching and the affected flow.
+
 ## Xcode and Swift
 
 An outer macOS sandbox can conflict with Swift's nested macro sandbox. When

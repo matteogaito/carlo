@@ -20,7 +20,7 @@ from carlo.models import Attempt, Base, Event, PlanRevision, Project, Task, Vali
 from carlo.provider import AgentProfile, AgentResult, ProviderError
 from carlo.orchestrator import ImplementationPipeline, TaskStopRequested
 from carlo.worker import _run_implementation_with_stop
-from tests.fakes import FakeProvider, add_managed_profiles
+from tests.fakes import FakeProvider, add_managed_profiles, delivery_contract
 
 
 @pytest.mark.asyncio
@@ -46,6 +46,46 @@ async def test_health_checks_database_without_authentication() -> None:
     await engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_validation_logs_require_login_match_task_and_stay_inside_artifact_root(tmp_path: Path) -> None:
+    from tests.test_orchestration import empty_orchestration_store
+
+    engine, factory = await empty_orchestration_store()
+    async with engine.begin() as connection:
+        await connection.execute(text("TRUNCATE users RESTART IDENTITY CASCADE"))
+    await bootstrap_admin(factory, "admin", "admin-password")
+    root = tmp_path / "artifacts"
+    root.mkdir()
+    log = root / "validation.log"
+    log.write_text("full output: 7 skipped")
+    outside = tmp_path / "private.log"
+    outside.write_text("must not leak")
+    link = root / "linked.log"
+    link.symlink_to(outside)
+    async with factory() as session:
+        project = Project(name="Test", key="TST", repository_path=str(tmp_path))
+        first = Task(id="TST-1", project=project, sequence=1, title="First", goal="Test")
+        second = Task(id="TST-2", project=project, sequence=2, title="Second", goal="Test")
+        session.add_all([first, second])
+        await session.flush()
+        runs = [ValidationRun(task_id=first.id, command="test", classification="TESTS_SKIPPED", summary="7 skipped", artifact_path=str(path)) for path in (log, outside, link)]
+        session.add_all(runs)
+        await session.commit()
+    app = create_app(factory, FakeProvider(""), Settings(app_origin="http://test", artifact_root=str(root)))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        route = f"/api/tasks/TST-1/validations/{runs[0].id}/log"
+        assert (await client.get(route)).status_code == 401
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        response = await client.get(route + "?tail=7")
+        assert response.status_code == 200
+        assert response.json()["content"] == "skipped"
+        assert (await client.get(route + "?tail=999999")).status_code == 422
+        assert (await client.get(f"/api/tasks/TST-2/validations/{runs[0].id}/log")).status_code == 404
+        for run in runs[1:]:
+            assert (await client.get(f"/api/tasks/TST-1/validations/{run.id}/log")).status_code == 404
+    await engine.dispose()
+
+
 def planning_output(
     plan: str = "# Plan\nRun the existing tests.",
     implementation_tasks: list[dict[str, object]] | None = None,
@@ -55,6 +95,7 @@ def planning_output(
             "brief_markdown": "# Brief\nEvidence: README.md",
             "plan_markdown": plan,
             "metadata": {
+                "delivery": delivery_contract("pytest -q"),
                 "skills": ["testing"],
                 "implementation_tasks": implementation_tasks if implementation_tasks is not None else [
                     feature_task("Implement task", "Complete the approved goal.")
@@ -669,6 +710,7 @@ async def test_task_stays_not_ready_until_plan_is_approved(tmp_path: Path) -> No
                 "brief_markdown": "# Brief\nEvidence: README.md",
                 "plan_markdown": "# Plan\nRun the existing tests.",
                 "metadata": {
+                    "delivery": delivery_contract("pytest -q"),
                     "title": "Add authenticated login",
                     "description": "Reuse the existing API boundary and session storage.",
                     "key_points": ["Preserve the current error envelope"],

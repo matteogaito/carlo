@@ -77,11 +77,17 @@ class Planner:
         if self.profile is not None and "carlo-planning" in self.profile.skills:
             instruction = f"/skill:carlo-planning {instruction}"
         original_instruction = instruction
-        for attempt in range(3):
+        attempts = self.profile.execution_policy.get("max_attempts", 3) if self.profile else 3
+        for attempt in range(attempts):
+            async def publish(event):
+                if event.get("type") in {"agent.execution_completed", "agent.execution_failed"}:
+                    event["payload"]["retry"] = attempt > 0
+                if on_event:
+                    await on_event(event)
             try:
                 self.last_result = await self.provider.run(
                     self.profile, instruction, request.repository_path or request.project.repository_path,
-                    f"{request.session_id[:160]}-{uuid4().hex}", on_event=on_event,
+                    f"{request.session_id[:160]}-{uuid4().hex}", on_event=publish,
                 )
                 raw = json.loads(self.last_result.output)
                 question = raw.get("question") if isinstance(raw, dict) else None
@@ -100,11 +106,13 @@ class Planner:
                     raise ValueError("parent planning must return feature-level children without file scopes")
                 if not request.technical_plan and not (output.metadata.validation_commands or request.project.validation_commands):
                     raise ValueError("parent plan needs final integration validation commands")
+                if not request.technical_plan:
+                    require_delivery(output.metadata.model_dump())
                 return output
             except ProviderError as error:
                 raise PlanningError(str(error)) from error
             except ValueError as error:
-                if attempt == 2:
+                if attempt == attempts - 1:
                     raise PlanningError(f"planner returned incomplete work packages: {error}") from error
                 if on_retry:
                     await on_retry({"attempt": attempt + 1, "error": str(error)})
@@ -117,7 +125,36 @@ class Planner:
         raise AssertionError("unreachable")
 
 
+class DeliveryContract(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    summary: str = Field(min_length=1)
+    evidence: list[str] = Field(min_length=1)
+    outputs: list[str] = Field(min_length=1)
+    commands: list[str] = Field(min_length=1)
+
+    @field_validator("evidence", "outputs", "commands")
+    @classmethod
+    def nonblank_entries(cls, values: list[str]) -> list[str]:
+        if any(not value.strip() for value in values):
+            raise ValueError("delivery entries must not be blank")
+        return values
+
+
+def require_delivery(metadata: dict[str, Any]) -> DeliveryContract:
+    if not metadata.get("delivery"):
+        raise ValueError(
+            "delivery procedure is unresolved: inspect project Markdown documentation and "
+            "ask the user before proposing a ready plan; metadata.delivery is required"
+        )
+    delivery = DeliveryContract.model_validate(metadata["delivery"])
+    if set(delivery.commands) - set(metadata.get("validation_commands") or []):
+        raise ValueError("delivery commands must be included in final validation_commands")
+    return delivery
+
+
 class PlanMetadata(BaseModel):
+    delivery: DeliveryContract | None = None  # Legacy records and technical slices remain readable.
     title: str | None = None
     description: str | None = None
     key_points: list[str] = Field(default_factory=list)
@@ -205,7 +242,14 @@ class ImplementationTask(BaseModel):
     def changes_match_editable_files(self) -> "ImplementationTask":
         editable = {item.path for item in self.files if item.mode in {"edit", "create"}}
         if set(self.changes) != editable or any(not value.strip() for value in self.changes.values()):
-            raise ValueError("changes must describe every edit/create file and no other file")
+            issues = []
+            if missing := editable - set(self.changes):
+                issues.append(f"changes is missing edit/create instructions for: {', '.join(sorted(missing))}")
+            if extra := set(self.changes) - editable:
+                issues.append(f"changes includes read_only or unlisted files: {', '.join(sorted(extra))}")
+            if blank := [path for path, instruction in self.changes.items() if not instruction.strip()]:
+                issues.append(f"changes has empty instructions for: {', '.join(sorted(blank))}")
+            raise ValueError("changes must describe every edit/create file and no other file; " + "; ".join(issues))
         return self
 
 
@@ -276,6 +320,12 @@ def planning_instruction(request: PlanningRequest, *, fresh_rework: bool = False
         "brief_markdown": "evidence-oriented repository understanding",
         "plan_markdown": "concrete implementation plan",
         "metadata": {
+            "delivery": None if request.technical_plan else {
+                "summary": "Agreed procedure and prerequisites for delivering this feature",
+                "evidence": ["project Markdown path/section or explicit Discovery user decision"],
+                "outputs": ["exact artifact or delivered checkout path"],
+                "commands": ["verified production and artifact-check commands, also in validation_commands"],
+            },
             "title": "short implementation title",
             "description": "concise description of the approved approach",
             "key_points": [],

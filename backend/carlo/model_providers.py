@@ -28,7 +28,7 @@ from .models import (
 from .model_usage import model_pricing
 
 MODEL_CATALOG_LIMIT = 8 * 1024 * 1024
-MANAGED_PROFILE_PACKAGES = ("superpowers", "ponytail")
+MANAGED_PROFILE_PACKAGES = ("ponytail",)
 DEFAULT_PROFILE_PACKAGES = MANAGED_PROFILE_PACKAGES
 MANAGED_PROFILE_SKILLS = ("frontend-design",)
 GLOBAL_PROFILE_SKILLS = ("carlo-runtime",)
@@ -181,7 +181,7 @@ async def resolve_agent_profile(
 ) -> Any:
     from .provider import AgentProfile, ResolvedModel, ResolvedPiPackage
 
-    tools = tuple(record.permissions.get("tools") or default_tools)
+    tools = tuple(record.permissions.get("tools", default_tools))
     runtime = await session.get(PiRuntimeSettings, 1)
     records = list(
         await session.scalars(
@@ -276,14 +276,25 @@ async def resolve_agent_profile(
         raise ModelProviderError("selected model has no verified context limits")
     reserve_percent = runtime.reserve_percent if runtime else 10
     keep_recent_percent = runtime.keep_recent_percent if runtime else 20
-    api_key = _provider_api_key(provider, cipher, selected=True)
+    subscription = provider.kind == "pi-subscription"
+    credential_path = None
+    auth_connection = None
+    if subscription:
+        from .subscription_auth import auth_directory, SubscriptionAuthError
+        try:
+            credential_path = str(auth_directory(provider) / "auth.json")
+        except SubscriptionAuthError as error:
+            raise ModelProviderError(str(error)) from error
+        auth_connection = provider.compatibility["carlo_subscription"]["connection_id"]
+    api_key = None if subscription else _provider_api_key(provider, cipher, selected=True)
     compatibility = dict(provider.compatibility)
+    compatibility.pop("carlo_subscription", None)
     default_api = (
         "openai-responses"
         if urlparse(provider.base_url).hostname == "api.openai.com"
         else "openai-completions"
     )
-    api = str(compatibility.pop("api", default_api))
+    api = "openai-codex-responses" if subscription else str(compatibility.pop("api", default_api))
     context_window, percent, compaction, sampling_params = resolve_runtime_policy(
         record.name, record.context_policy or {}, context_window, max_tokens,
         reserve_percent, keep_recent_percent, api=api,
@@ -308,13 +319,14 @@ async def resolve_agent_profile(
             package for package in packages
             if getattr(package, "identity", package) != "superpowers"
         )
-    is_omlx = provider.slug == "omlx"
     pricing, pricing_source = model_pricing(provider.base_url, model.external_id, provider.slug)
+    if subscription:
+        pricing, pricing_source = None, "subscription"
     return AgentProfile(
         profile_id=record.id,
         name=record.name,
         model=None,
-        effort="off" if is_omlx else record.effort,
+        effort=record.effort,
         tools=tools,
         skills=skills,
         resolved_model=ResolvedModel(
@@ -328,9 +340,12 @@ async def resolve_agent_profile(
             external_id=model.external_id,
             display_name=model.display_name or model.external_id,
             api_key=api_key,
+            billing_mode="subscription" if subscription else "api",
+            auth_connection=auth_connection,
+            credential_path=credential_path,
             compatibility=compatibility,
             input_modalities=tuple(model.input_modalities or ["text"]),
-            reasoning=False if is_omlx else model.reasoning or bool(record.effort and record.effort != "off"),
+            reasoning=model.reasoning or bool(record.effort and record.effort != "off"),
             context_window=context_window,
             max_tokens=max_tokens,
             compaction_enabled=runtime.compaction_enabled if runtime else True,
@@ -340,6 +355,9 @@ async def resolve_agent_profile(
             sampling_params=sampling_params,
         ),
         packages=packages,
+        permissions=dict(record.permissions),
+        context_policy=dict(record.context_policy or {}),
+        execution_policy=dict(record.execution_policy or {}),
     )
 
 
@@ -458,6 +476,9 @@ def parse_openai_models(payload: Any) -> list[DiscoveredModel]:
 async def fetch_openai_models(
     provider: ModelProvider, api_key: str | None
 ) -> list[DiscoveredModel]:
+    if provider.kind == "pi-subscription":
+        from .subscription_auth import subscription_catalog
+        return parse_openai_models(await subscription_catalog(provider))
     return parse_openai_models(
         await asyncio.to_thread(_fetch_json, provider.base_url, api_key)
     )

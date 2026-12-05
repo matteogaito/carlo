@@ -1,19 +1,89 @@
 # Backend code index
 
+## ChatGPT subscription and remote device login
+
+Admin Settings start Pi's Codex device-code login and poll public progress only.
+Pi owns token exchange and renewal; server credential stores live outside project
+repositories with 0700 directories/0600 files. Jobs share the selected store through
+a symlink so Pi serializes rotating-token refreshes. Each new authorization has a
+distinct connection ID/store, preserving running sessions and snapshot auditability.
+Subscription models use the same role catalog; no API-key or provider fallback is
+configured. Usage retains token counts and an explicit subscription source, never
+API catalog estimates. Pending logins are owner-bound, cancellable and time-limited;
+server shutdown cancels them. Disconnect disables the provider and clears Pi stores.
+
+- Device login lifecycle and catalog persistence: `carlo/subscription_auth.py::SubscriptionAuth`
+- Pi OAuth adapter (public output only): `../scripts/pi-subscription-auth.mjs`
+- Admin connection routes: `carlo/api.py::start_chatgpt_login`, `chatgpt_login_status`, `cancel_chatgpt_login`, `disconnect_chatgpt`
+- Provider adapter and exact role resolution: `carlo/model_providers.py::fetch_openai_models`, `resolve_agent_profile`
+- Shared credential store and sandbox exclusions: `carlo/pi_runtime.py::PiRuntimeSnapshotBuilder.materialize`
+- Subscription usage and totals: `carlo/model_usage.py::model_usage_event`, `recover_model_usage`, `summarize_model_usage`
+- Regression checks including offline installed-Pi integration: `tests/test_subscription_auth.py`
+- Runtime selection at service startup: `../scripts/carlo-service.sh` resolves a bare `pi` from the user's configured npm global prefix, retaining explicit `CARLO_PI_EXECUTABLE` paths. Login/catalog helpers share the existing `pi-runtime.lock` with executions so the weekly npm updater cannot replace Pi mid-login.
+
+## Localized UI error contract
+
+Subscription operations return stable error keys and safe parameters; the browser
+owns their display language. Pending login failures carry message keys, never token
+responses. Other technical evidence and user/model content retain their source text.
+
+- Structured connector errors: `carlo/subscription_auth.py::SubscriptionAuthError.detail`
+- HTTP propagation: `carlo/api.py::start_chatgpt_login`, `chatgpt_login_status`, `cancel_chatgpt_login`, `disconnect_chatgpt`
+
+## Live connections and Discovery Stop
+
+New WebSocket connections without an `after` cursor start at the current event
+sequence and announce it via `connection.ready`; explicit cursors still replay
+persisted events. An idle disconnect terminates its database polling loop.
+Discovery turns remain RUNNING through candidate planning. A cancellation monitor
+interrupts both silent RPC reasoning and JSON planning, closes the runtime, and
+preserves the transcript. `discovery.response.completed` publishes the chat reply
+before planning; `discovery.turn.completed` means the complete turn has finished.
+
+- Live cursor and disconnect: `carlo/api.py::events_socket`
+- Whole-turn cancellation: `carlo/discovery_runtime.py::DiscoveryRuntime.run_next`, `_run`, `_complete`
+- Stop request: `carlo/api.py::stop_discovery`
+- Live/replay and cancellation checks: `tests/test_events.py`, `tests/test_discovery_runtime.py::test_stop_interrupts_silent_reasoning_and_candidate_planning`
+
 ## Validation watchdog and live logs
 
 Each validation command has a 30-minute wall-clock limit, independent of Pi's idle watchdog. Output goes directly to the artifact while a RUNNING validation row makes it available through diagnostics. Timeout terminates the isolated process group (TERM, five-second grace, then KILL), persists TIMED_OUT/124 and feeds the normal retry path. Stop cancels the runner once and performs the same cleanup, recording CANCELLED. Start/completion events retain command, attempt, artifact and final outcome.
 
 Validation commands run through Bash with `pipefail`, so `&&`, pipes and redirection keep their declared meaning without hiding failed pipeline stages. Requested Xcode suites are still checked in command chains. A timed-out command is not spawned again on the unchanged checkout: simple commands use canonical argv while shell programs preserve their quoting and expansion syntax; native Git tree fingerprints include the tree left by the command. Identical repeats return REPEAT_PREVENTED/125 to Pi for correction. Legacy timeout commands are normalized again; missing old tree data is explicitly reported while conservatively adopting the current tree. Each execution preserves its own log, including recovery within the same attempt.
 
+Denied process-group signals fall back to the owned validation leader and are
+recorded in the validation log and `validation.cleanup_warning`. Cleanup failures
+do not erase TIMED_OUT/CANCELLED evidence or bypass repeat prevention. A leader
+still alive after bounded cleanup raises `ValidationCleanupError`: orchestration
+blocks with an explicit reason instead of automatically recovering the command.
+
 - Deadline, process lifecycle and validation: `carlo/orchestrator.py::VALIDATION_TIMEOUT_SECONDS`, `_terminate_validation`, `ImplementationPipeline._validate`
 - Input identity: `carlo/orchestrator.py::_validation_command_key`, `carlo/git.py::GitWorkspace.tree_hash`
 - Stop propagation: `carlo/worker.py::_run_implementation_with_stop`
 - Live artifact diagnostics: `carlo/api.py::diagnostic_task_logs`
 
+Xcode test validations capture a new `.xcresult` per invocation under that run's
+artifact directory, preserving any pre-existing result bundle requested by the
+plan. Ordinary shell chains use a PATH wrapper; simple absolute invocations are
+also captured. Absolute tool invocations inside shell programs retain legacy
+output checks. Structured XCTest cases distinguish passed, failed, skipped and
+missing selections; skipped required selections and runs with no executed checks
+fail validation. Reports include assertion failures and sampled skip reasons with
+source locations. Only result data is parsed; CARLO does not interpret Swift.
+
+Failure feedback retains all failed checks from the latest failing attempt after
+the last verified checkpoint, including command, exit code, classification and
+log path. Successful trailing checks cannot displace the failure evidence sent to
+Worker/Advisor. Authenticated task log reads accept validation IDs, enforce task
+ownership, stay under the artifact root and return a bounded tail.
+
+- Capture and structured evidence: `carlo/xcode_validation.py::prepare_capture`, `read_results`, `result_summary`
+- Retry/Advisor feedback: `carlo/orchestrator.py::_validation_feedback`, `ImplementationPipeline._latest_failed_validations`
+- Authenticated log reader: `carlo/api.py::validation_log`, `_artifact_tail`
+
 ## Per-task model cost estimates
 
-Only new final assistant responses are recorded. Pi receives prices from its installed OpenAI/OpenRouter chat-model catalog, including cache rates and long-context tiers; local OMLX has zero provider API charge. Missing catalogs or prices remain unknown rather than appearing free. Applied rates and their source are captured with provider, model, profile, response identity and token counts; CARLO calculates the USD estimate from those counters, including cache TTL and context tiers. Streaming updates and session summaries are not charged again. Failed and truncated attempts retain their already recorded usage.
+Only new final assistant responses are recorded. Pi receives prices from its installed OpenAI/OpenRouter chat-model catalog, including cache rates and long-context tiers. Explicit provider-reported charges take precedence; missing rates remain unknown regardless of endpoint location. Missing catalogs or prices remain unknown rather than appearing free. Applied rates and their source are captured with provider, model, profile, response identity and token counts; CARLO retains provider/catalog/legacy provenance and calculates estimates from those counters, including cache TTL and context tiers. Streaming updates and session summaries are not charged again. Failed and truncated attempts retain their already recorded usage.
 
 Task planning, technical planning, implementation and escalation persist `model.usage` events. Discovery proposal planning is attributed when its task is created; task-linked rework chats are charged to that task. Task detail sums these events; a parent includes itself and every child, including superseded children. Response identities prevent duplicate totals. Unpriced calls stay visible alongside the known subtotal. Unattached Discovery conversations, provider invoice adjustments, hardware and electricity are not included. Recorded calls with complete counters but missing prices can be estimated on read from the current installed catalog. These recovered estimates are marked and never modify the original events; calls before usage recording began cannot be reconstructed.
 
@@ -21,16 +91,24 @@ Task planning, technical planning, implementation and escalation persist `model.
 - Managed Pi prices and final-response stream: `carlo/pi_runtime.py::PiRuntimeSnapshotBuilder.materialize`, `carlo/provider.py::PiProvider.run`
 - Task callbacks: `carlo/api.py::continue_planning`, `carlo/orchestrator.py::ImplementationPipeline._prepare_technical_plan`, `ImplementationPipeline._pi_step_handler`
 - Parent totals: `carlo/api.py::_task_view`
+- Token and cost totals per exact profile/provider/model, with response deduplication: `carlo/model_usage.py::summarize_model_usage`
+- Parent per-task ledger: `carlo/api.py::_task_view` groups recovered usage by the owning event's task ID, applying the same response deduplication as the aggregate. `model_cost.by_task` includes parent-only work, all children (including superseded ones) and explicit empty histories; known subtotals reconcile with the total. Subscription calls remain distinct from unknown/API cost.
 
 ## Agent selection and execution evidence
 
-Model selection belongs to coding-agent profiles. Tasks have no model override. Each invocation resolves its profile again; escalation selects the complete coder-expert profile and records a durable handoff. A technical slice, replan or manual retry starts from implementation again. Actual launches record `agent.selected` with the selected profile, provider, model and session; task detail exposes the latest launch and recent history independently of usage and billing.
+CARLO assigns jobs to its catalog profiles; Pi executes the complete assigned configuration. New assignments resolve current settings, while an existing Pi session/continuation preserves its full manifest. Changed or legacy-incomplete session configurations are rejected before launch; Discovery explicitly assigns a new session on profile changes. Tasks have no model override. Advisor plan revisions return to Worker. Expert handoffs require an explicit Advisor diagnosis of an unsuccessful Worker loop and select the whole destination profile; reaching an attempt limit never selects the expert automatically. Launch events retain a sanitized full configuration and deterministic identity; lifecycle events retain duration, retry and runtime outcome. Task detail joins actual validation outcomes to the corresponding session and keeps parent/child attribution explicit.
 
 - Fresh profile resolution: `carlo/model_providers.py::resolve_agent_profile`
 - Coding role and handoff: `carlo/orchestrator.py::ImplementationPipeline._coding_profile_id`
+- Bounded Advisor contract correction and explicit failed-review retry: `carlo/orchestrator.py::ImplementationPipeline._advisor_response`, `ImplementationPipeline.run`
+- Exhausted child review budget is recorded as `execution.retry_limit_reached`, with actual consultation count, configured limit and selected profile: `carlo/orchestrator.py::ImplementationPipeline.run`
 - Launch evidence: `carlo/agent_activity.py`, `carlo/provider.py::PiProvider.run`
 - Task detail: `carlo/api.py::_task_view`
 - Legacy override removal: `alembic/versions/f7a8b9c0d1e2_agent_profile_routing.py`
+- Profile limits and validation: `carlo/execution_policy.py::normalize_execution_policy`
+- Policy persistence: `alembic/versions/a8b9c0d1e2f3_profile_execution_policy.py`
+- Advisor profile rename, preserving identity/settings: `alembic/versions/b9c0d1e2f3a4_advisor_profile.py`
+- Architectural contract: `../docs/architecture/provider-agnostic-role-orchestration.md`
 
 ## Plan approval notifications
 
@@ -38,6 +116,24 @@ Plan approval records the number of newly created tasks, including parent revisi
 
 - Approval and child events: `carlo/api.py::approve_plan_revision`, `carlo/api.py::_materialize_plan_subtasks`
 - Summary and filtering: `carlo/telegram.py::format_event`, `TelegramNotifier.deliver_next`
+
+## Project artifact delivery and unified planning
+
+Every JSON/RPC Pi launch receives a shared policy to search project Markdown for
+delivery instructions and ask in Discovery when absent; no filename is mandatory.
+Feature plans need an explicit delivery contract with evidence, outputs and
+production/check commands included in final validation. Missing contracts block
+approval and Discovery task creation. Existing approved executions are preserved.
+CARLO does not infer build
+commands from source. The policy text and skill hashes participate in execution
+snapshots, so incompatible continuations require a new job/session.
+
+- Shared launch policy and snapshot identity: `carlo/provider.py::PROJECT_DELIVERY_PROMPT`, `PiProvider._profile_arguments`, `PiProvider._execution_configuration`
+- Agent policy: `../prompts/project-delivery.md`
+- Unified planning and MIT attribution: `../skills/carlo-planning/SKILL.md`, `../skills/carlo-planning/NOTICE`
+- Parent final validation gate: `carlo/orchestrator.py::ImplementationPipeline._validate`
+- Delivery contract and readiness gates: `carlo/planning.py::DeliveryContract`, `require_delivery`, `Planner.plan`; `carlo/api.py::approve_plan_revision`, `validate_task_proposal`
+- Retire Superpowers while preserving artifacts/history: `alembic/versions/c0d1e2f3a4b5_retire_superpowers.py`
 
 ## Project file browsing
 
@@ -87,7 +183,7 @@ Validation also runs when a provider produces no new diff: existing code may alr
 
 At parent execution start, before the first technical plan, a start commit preserves the current tracked edits and non-ignored new files on its branch. The durable `git.task_started` event records this SHA separately from verified checkpoints; retries reuse it. Fresh rework records a new start. The existing execution lock serializes snapshots with implementation; queued feature plans do not prepare branches early.
 
-Changes outside suggested files and declared deviations continue through validation. Schema-valid technical revisions are applied automatically, with before/after fields retained as warnings in the same transaction. Child warnings are also attached to the parent; task detail retrieves their complete history independently of the recent activity limit. Schema and project-boundary checks remain enforced.
+Changes outside suggested files and declared deviations continue through validation. Schema-valid technical revisions are applied automatically and return to Worker, with before/after fields retained as warnings in the same transaction. Contract errors return to the Advisor within its configured response attempts and identify conflicting paths. Child warnings are also attached to the parent; task detail retrieves their complete history independently of the recent activity limit. Schema and project-boundary checks remain enforced.
 
 - Start commit: `carlo/git.py::GitWorkspace.start`, `carlo/task_start.py::ensure_parent_start`
 - Execution handoff: `carlo/orchestrator.py::ImplementationPipeline.run`
@@ -104,7 +200,7 @@ Each planner call uses a fresh Pi session, including format retries. Technical s
 
 ## Model thinking policy
 
-Explicit profile effort enables reasoning in Pi for remote models even when a generic model catalog omits that capability. The omlx provider runs with thinking off.
+Profile effort and model capabilities determine Pi reasoning for every provider. Provider names and endpoint locations do not force effort or reasoning off. Explicit empty tool permissions disable Pi tools rather than enabling defaults.
 
 - Catalog parsing: `carlo/model_providers.py::parse_openai_models`
 - Effective profile: `carlo/model_providers.py::resolve_agent_profile`
@@ -130,7 +226,7 @@ A final assistant response with `stopReason: length` is incomplete, even when Pi
 
 ## Pi-owned source inspection
 
-Pi reads and interprets source with its tools. CARLO passes the approved Brief, work contract, permitted files and optional location hints, while checking metadata size and path boundaries. No source content, language parsing or symbol extraction is performed when building implementation instructions.
+Pi reads and interprets source with its tools, including checking whether suggested paths exist and are files or directories. CARLO passes the approved Brief, work contract, suggested paths and optional location hints, while checking metadata size and project boundaries (including resolved symlink targets). Filesystem existence and type do not block the handoff. No source content, language parsing or symbol extraction is performed when building implementation instructions.
 
 - Instruction handoff and path checks: `carlo/context_pack.py::build_context_pack`
 - Planning and implementation invocation: `carlo/orchestrator.py::ImplementationPipeline._prepare_technical_plan`, `ImplementationPipeline.run`
@@ -142,3 +238,15 @@ Pi sessions disable global skill discovery while keeping Carlo's explicit profil
 
 - Pi launch flags: `carlo/provider.py::PiProvider.run`, `PiProvider.open_conversation`
 - Package resolution: `carlo/model_providers.py::resolve_agent_profile`
+
+## macOS unattended UI-test setup
+
+Production checks and deployment report the UI automation authentication gate;
+`make mac-check` also allows checking it before deployment and exits nonzero for
+missing/unknown readiness. Checks are read-only, bounded to five seconds and
+skip macOS commands on Linux. App-management, Accessibility and keychain grants
+remain explicit manual checks, with the effective interpreter path displayed.
+
+- Status and report: `carlo/production.py::report_macos_ui_automation`
+- Deploy integration: `carlo/production.py::main`, `scripts/carlo-service.sh::check`
+- Operator commands: `Makefile::mac-check`, `README.md::macOS permissions for app builds and UI tests`

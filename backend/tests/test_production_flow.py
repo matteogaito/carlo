@@ -14,6 +14,39 @@ from carlo.production import validate_production_settings
 ROOT = Path(__file__).parents[2]
 
 
+@pytest.mark.parametrize("explicit", [False, True])
+def test_service_uses_the_user_npm_pi_unless_an_explicit_executable_is_configured(tmp_path, explicit):
+    import shutil
+
+    install = tmp_path / "install"
+    scripts = install / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copyfile(ROOT / "scripts/carlo-service.sh", scripts / "carlo-service.sh")
+    venv = install / "backend/.venv/bin"
+    venv.mkdir(parents=True)
+    uvicorn = venv / "uvicorn"
+    uvicorn.write_text('#!/bin/sh\nprintf "%s" "$CARLO_PI_EXECUTABLE"\n')
+    uvicorn.chmod(0o755)
+    prefix = tmp_path / "npm-global"
+    (prefix / "bin").mkdir(parents=True)
+    npm_pi = prefix / "bin/pi"
+    npm_pi.write_text('#!/bin/sh\nexit 0\n')
+    npm_pi.chmod(0o755)
+    npm = tmp_path / "npm"
+    npm.write_text(f'#!/bin/sh\nprintf "%s" "{prefix}"\n')
+    npm.chmod(0o755)
+    config = tmp_path / "config/carlo"
+    config.mkdir(parents=True)
+    selected = "/custom/pi" if explicit else "pi"
+    (config / ".env.production").write_text(f'CARLO_PI_EXECUTABLE={selected}\n')
+    result = subprocess.run(["/bin/bash", str(scripts / "carlo-service.sh"), "api"],
+        capture_output=True, text=True, timeout=5,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path),
+             "XDG_CONFIG_HOME": str(tmp_path / "config"), "CARLO_NPM_EXECUTABLE": str(npm)})
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (selected if explicit else str(npm_pi))
+
+
 def test_debug_enables_verbose_timestamped_api_and_worker_logs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -158,6 +191,70 @@ def test_launchd_bootstrap_restarts_an_existing_service(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert marker.read_text().strip() == "restarted"
+
+
+@pytest.mark.parametrize("output,code,ready", [
+    ("Automation Mode is disabled.\nThis device DOES NOT REQUIRE user authentication to enable Automation Mode.\n", 0, True),
+    ("Automation Mode is enabled.\nThis device requires user authentication to enable Automation Mode.\n", 0, False),
+    ("", 0, False),
+    ("This device DOES NOT REQUIRE user authentication", 1, False),
+])
+def test_macos_preflight_reports_authentication_not_current_automation_mode(monkeypatch, capsys, output, code, ready):
+    from carlo import production
+
+    calls = []
+    def query(command, **kwargs):
+        calls.append(command)
+        assert kwargs["timeout"] <= 5
+        return subprocess.CompletedProcess(command, code, stdout=output, stderr="")
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", query)
+    assert production.report_macos_ui_automation() is ready
+    text = capsys.readouterr().out
+    assert calls == [["/usr/bin/automationmodetool"]]
+    assert "App Management" in text and "keychain" in text
+    if ready:
+        assert "not required" in text
+        assert "WARNING" not in text
+    else:
+        assert "WARNING" in text
+        assert "enable-automationmode-without-authentication" in text
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError(), subprocess.TimeoutExpired("automationmodetool", 5)])
+def test_macos_preflight_reports_unavailable_query(monkeypatch, capsys, error):
+    from carlo import production
+
+    def unavailable(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(subprocess, "run", unavailable)
+    assert production.report_macos_ui_automation() is False
+    assert "Could not verify" in capsys.readouterr().out
+
+
+def test_macos_preflight_does_not_run_macos_commands_on_linux(monkeypatch, capsys):
+    from carlo import production
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("macOS tool was invoked on Linux")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(subprocess, "run", unexpected)
+    assert production.report_macos_ui_automation() is True
+    assert capsys.readouterr().out == ""
+
+
+def test_production_check_includes_preflight_without_blocking_non_ui_projects(monkeypatch):
+    from carlo import production
+
+    calls = []
+    monkeypatch.setattr(production, "validate_production_settings", lambda settings: calls.append("settings"))
+    monkeypatch.setattr(production, "report_macos_ui_automation", lambda: calls.append("macos") or False, raising=False)
+    production.main()
+    assert calls == ["settings", "macos"]
 
 
 def test_production_template_and_commands_are_complete() -> None:

@@ -4,7 +4,7 @@ import pytest
 
 from carlo.planning import Planner, PlanningError, PlanningQuestion, PlanningRequest
 from carlo.models import Project
-from tests.fakes import FakeProvider
+from tests.fakes import FakeProvider, delivery_contract
 
 
 @pytest.mark.asyncio
@@ -14,6 +14,7 @@ async def test_planner_uses_same_contract_for_task_and_discovery():
     valid = PlanPayload.model_validate({
         "brief_markdown": "Brief", "plan_markdown": "Plan",
         "metadata": {
+            "delivery": delivery_contract("pytest -q"),
             "skills": [], "validation_commands": ["pytest -q"],
             "browser_validation": False, "build_required": False,
             "run_required": False, "deployment_expected": False,
@@ -42,6 +43,14 @@ async def test_planner_uses_same_contract_for_task_and_discovery():
     provider.output = json.dumps(missing_final)
     with pytest.raises(PlanningError, match="final integration validation"):
         await planner.plan(PlanningRequest(project, "One", "Deliver one", "untested"))
+
+    missing_delivery = valid.model_dump()
+    missing_delivery["metadata"].pop("delivery")
+    question = "Nessun Markdown descrive la consegna: vuoi ricevere uno ZIP o il checkout validato?"
+    provider.outputs = [json.dumps(missing_delivery), json.dumps({"question": question})]
+    result = await planner.plan(PlanningRequest(project, "One", "Deliver one", "delivery-missing"))
+    assert result == PlanningQuestion(question)
+    assert "metadata.delivery is required" in provider.calls[-1][1]
 
 
 @pytest.mark.asyncio

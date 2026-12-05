@@ -29,7 +29,79 @@ from carlo.models import (
 )
 from carlo.provider import ConversationEvent, ConversationState
 from carlo.planning import proposal_source
-from tests.fakes import FakeProvider
+from tests.fakes import FakeProvider, delivery_contract
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["chat", "planning"])
+async def test_stop_interrupts_silent_reasoning_and_candidate_planning(tmp_path, phase):
+    engine = create_async_engine("postgresql+psycopg:///carlo_test")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+        await connection.execute(text("TRUNCATE projects RESTART IDENTITY CASCADE"))
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class BlockingSession(Session):
+        aborted = False
+        closed = False
+
+        async def prompt(self, message, *, images=()):
+            if phase == "chat":
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+            yield ConversationEvent("tool_execution_end", {"toolName": "discovery_state", "result": {"details": {
+                "summary": "Agreed feature", "task_proposals": [{"id": "feature", "title": "Feature", "megaprompt": "Implement", "depends_on": []}],
+            }}})
+            yield ConversationEvent("agent_end", {})
+
+        async def abort(self): self.aborted = True
+        async def close(self): self.closed = True
+
+    class BlockingProvider(Provider):
+        async def run(self, *args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+    async with factory() as session:
+        discovery = Discovery(project=Project(name="Stop", key="STOP", repository_path=str(tmp_path)),
+                              title="Interrupt planning", provider_session_id="stop-test", state={}, memory_path=str(tmp_path / "MEMORY.md"))
+        message = DiscoveryMessage(discovery=discovery, sequence=1, role="user", content="Investigate imports")
+        turn = DiscoveryTurn(discovery=discovery, input_message=message)
+        session.add_all([discovery, message, turn])
+        await session.commit()
+        turn_id, discovery_id = turn.id, discovery.id
+    provider = BlockingProvider()
+    provider.session = BlockingSession()
+    runtime = DiscoveryRuntime(factory, provider, Path("/guard.mjs"))
+    execution = asyncio.create_task(runtime.run_next())
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        async with factory() as session:
+            current = await session.get(DiscoveryTurn, turn_id)
+            assert current.status == "RUNNING"  # Includes canonical candidate planning.
+            current.cancel_requested_at = datetime.now(UTC)
+            await session.commit()
+        assert await asyncio.wait_for(execution, 3) == discovery_id
+        assert cancelled.is_set()
+        assert provider.session.aborted and provider.session.closed
+        async with factory() as session:
+            assert (await session.get(DiscoveryTurn, turn_id)).status == "INTERRUPTED"
+            record = await session.get(Discovery, discovery_id)
+            assert all(not proposal.get("plan_draft") for proposal in record.state.get("task_proposals", []))
+    finally:
+        if not execution.done():
+            execution.cancel()
+            await asyncio.gather(execution, return_exceptions=True)
+        await runtime.close()
+        await engine.dispose()
 
 
 def test_normalized_state_keeps_created_proposals_and_ignores_model_created_ids() -> None:
@@ -83,9 +155,11 @@ class Provider:
         self.session = Session()
         self.profiles = []
         self.open_kwargs = []
+        self.session_ids = []
 
     async def open_conversation(self, profile, *args, **kwargs):
         self.profiles.append(profile)
+        self.session_ids.append(args[1])
         self.open_kwargs.append(kwargs)
         return self.session
 
@@ -130,6 +204,7 @@ async def test_discovery_candidates_use_canonical_planner_and_keep_unchanged_dra
         await session.commit()
         discovery_id = discovery.id
     output = {"brief_markdown": "Brief", "plan_markdown": "Plan", "metadata": {
+        "delivery": delivery_contract("pytest -q"),
         "skills": [], "validation_commands": ["pytest -q"], "browser_validation": False,
         "build_required": False, "run_required": False, "deployment_expected": False,
         "risk_flags": [], "affected_areas": [], "implementation_tasks": [{
@@ -193,6 +268,23 @@ async def test_discovery_candidates_use_canonical_planner_and_keep_unchanged_dra
         candidate = discovery.state["task_proposals"][0]
         assert candidate["draft_source"] != proposal_source(candidate, discovery.state)
         assert len(stale_provider.calls) == 1
+
+    question = "Nei Markdown manca la consegna: vuoi il checkout validato o un pacchetto?"
+    await DiscoveryRuntime(factory, FakeProvider(json.dumps({"question": question})), Path("/guard.mjs"))._plan_candidates(discovery_id)
+    async with factory() as session:
+        discovery = await session.get(Discovery, discovery_id)
+        assert question in discovery.state["unresolved_questions"]
+        assert discovery.state["task_proposals"][0]["plan_draft"] is None
+        assert discovery.state["task_proposals"][0]["planning_error"] == question
+        assert any(question in message.content for message in discovery.messages)
+        discovery.state = {**discovery.state, "unresolved_questions": [],
+                           "decisions": ["User: deliver the validated checkout."]}
+        await session.commit()
+    await DiscoveryRuntime(factory, FakeProvider(json.dumps(output)), Path("/guard.mjs"))._plan_candidates(discovery_id)
+    async with factory() as session:
+        discovery = await session.get(Discovery, discovery_id)
+        assert discovery.state["task_proposals"][0]["plan_draft"]["metadata"]["delivery"]
+        assert discovery.state["task_proposals"][0]["planning_error"] is None
     await engine.dispose()
 
 
@@ -739,6 +831,8 @@ async def test_discovery_restart_uses_current_profile_model(tmp_path: Path) -> N
         factory, first_process, Path("/guard.mjs"), credential_cipher=cipher
     )
     await runtime.run_next()
+    async with factory() as session:
+        first_session_id = (await session.get(Discovery, discovery_id)).provider_session_id
     await runtime.close()
     async with factory() as session:
         profile = await session.get(AgentProfile, profile_id)
@@ -762,6 +856,11 @@ async def test_discovery_restart_uses_current_profile_model(tmp_path: Path) -> N
 
     assert first_process.profiles[0].resolved_model.external_id == "first"
     assert second_process.profiles[0].resolved_model.external_id == "second"
+    assert second_process.session_ids[0] != first_session_id
+    async with factory() as session:
+        assignments = list(await session.scalars(select(Event).where(Event.discovery_id == discovery_id, Event.type == "discovery.profile_assigned").order_by(Event.sequence)))
+        assert len(assignments) == 2
+        assert assignments[-1].payload["previous_session_id"] == first_session_id
     assert {"carlo-runtime", "carlo-discovery", "frontend-design"} <= set(
         first_process.profiles[0].skills
     )

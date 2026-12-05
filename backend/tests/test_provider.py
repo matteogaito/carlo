@@ -15,10 +15,144 @@ from carlo.provider import (
     ContextLimitError,
     OutputLimitError,
     PiProvider,
+    PROJECT_DELIVERY_PROMPT,
     ProviderError,
     ResolvedModel,
     ResolvedPiPackage,
 )
+
+
+@pytest.mark.asyncio
+async def test_profile_budget_keeps_usage_and_records_failed_job(tmp_path: Path):
+    executable = tmp_path / "pi"
+    executable.write_text("#!/usr/bin/env python3\nimport json\nprint(json.dumps({'type':'message_end','message':{'role':'assistant','responseId':'cost-1','usage':{'input':1000,'output':1000},'content':[{'type':'text','text':'done'}],'stopReason':'stop'}}))\n")
+    executable.chmod(0o755)
+    profile = AgentProfile("advisor", None, "high", ("read",), (),
+        replace(_resolved_model(), pricing={"input":2,"output":10,"cacheRead":0,"cacheWrite":0}),
+        execution_policy={"max_cost_usd":"0.001"})
+    seen = []
+    async def collect(event): seen.append(event)
+    provider = PiProvider(str(executable), tmp_path / "sessions", runtime_builder=PiRuntimeSnapshotBuilder(tmp_path / "runtime"))
+    with pytest.raises(ProviderError, match="cost budget"):
+        await provider.run(profile, "Diagnose", str(tmp_path), "job-one", on_event=collect)
+    assert any(event["type"] == "model.usage" for event in seen)
+    assert seen[-1]["type"] == "agent.execution_failed"
+    assert seen[-1]["payload"]["profile"] == "advisor"
+    assert seen[-1]["payload"]["model_calls"] == 1
+    assert seen[-1]["payload"]["cost_usd"] == "0.012"
+    assert seen[0]["payload"]["configuration"]["effort"] == "high"
+
+
+def test_managed_profile_requires_snapshot_and_explicit_empty_tools_disable_tools(tmp_path: Path):
+    provider = PiProvider("pi", tmp_path)
+    profile = AgentProfile("advisor", None, "high", (), (), _resolved_model(), permissions={"tools": []})
+    with pytest.raises(ProviderError, match="snapshot"):
+        provider._runtime(profile, "job", str(tmp_path))
+    assert "--no-tools" in provider._profile_arguments(profile)
+    provider.runtime_builder = PiRuntimeSnapshotBuilder(tmp_path / "runtime")
+    with pytest.raises(ProviderError, match="resolved execution configuration"):
+        provider._runtime(AgentProfile("advisor", None, None, (), ()), "job", str(tmp_path))
+
+
+@pytest.mark.asyncio
+async def test_unknown_cost_budget_prevents_launch(tmp_path: Path):
+    profile = AgentProfile("advisor", None, None, (), (), _resolved_model(), execution_policy={"max_cost_usd": "1"})
+    seen = []
+    async def collect(event): seen.append(event)
+    provider = PiProvider("/no-such-pi", tmp_path, runtime_builder=PiRuntimeSnapshotBuilder(tmp_path / "runtime"))
+    with pytest.raises(ProviderError, match="requires known model rates"):
+        await provider.run(profile, "Work", str(tmp_path), "unknown-budget", collect)
+    assert not (tmp_path / "runtime").exists()
+    assert seen[-1]["type"] == "agent.execution_failed"
+
+
+@pytest.mark.asyncio
+async def test_delivery_policy_is_loaded_and_cannot_change_inside_an_existing_session(tmp_path, monkeypatch):
+    import carlo.provider as module
+
+    policy = tmp_path / "delivery-policy.md"
+    policy.write_text("Read DELIVERY.md before planning an artifact.")
+    monkeypatch.setattr(module, "PROJECT_DELIVERY_PROMPT", policy)
+    executable = tmp_path / "fake-pi"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport json, sys\n"
+        "policy = sys.argv[sys.argv.index('--append-system-prompt') + 1]\n"
+        "print(json.dumps({'type': 'final', 'output': policy}))\n"
+    )
+    executable.chmod(0o755)
+    profile = AgentProfile("plan", None, None, ("read",), (), _resolved_model())
+    provider = PiProvider(str(executable), tmp_path / "sessions",
+                          runtime_builder=PiRuntimeSnapshotBuilder(tmp_path / "runtime"))
+    result = await provider.run(profile, "Plan delivery", str(tmp_path), "delivery-session")
+    assert result.output == policy.read_text()
+    manifest = json.loads((tmp_path / "runtime/delivery-session/manifest.json").read_text())
+    assert manifest["configuration"]["project_delivery_policy"] == policy.read_text()
+    policy.write_text("A changed policy must require a new session.")
+    with pytest.raises(ProviderError, match="execution profile changed"):
+        await provider.run(profile, "Continue delivery", str(tmp_path), "delivery-session")
+    fresh = await provider.run(profile, "Plan delivery", str(tmp_path), "new-delivery-session")
+    assert fresh.output == policy.read_text()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extension_blocks", [False, True])
+async def test_rpc_profile_tool_cap_aborts_and_records_failure(tmp_path: Path, extension_blocks: bool):
+    executable = tmp_path / "rpc-pi"
+    script = "#!/usr/bin/env python3\nimport json,sys\nfor line in sys.stdin:\n c=json.loads(line)\n print(json.dumps({'type':'response','id':c['id'],'command':c['type'],'success':True}),flush=True)\n if c['type']=='prompt':\n"
+    script += "  print('CARLO_TOOL_BUDGET_EXCEEDED',file=sys.stderr,flush=True)\n" if extension_blocks else "  for i in range(2): print(json.dumps({'type':'tool_execution_start','toolName':'read'}),flush=True)\n"
+    executable.write_text(script + "  print(json.dumps({'type':'agent_end'}),flush=True)\n")
+    executable.chmod(0o755)
+    profile = AgentProfile("advisor", "test/model", None, ("read",), (), execution_policy={"max_tool_calls":1})
+    provider = PiProvider(str(executable), tmp_path / "sessions")
+    session = await provider.open_conversation(profile, str(tmp_path), "rpc-tools")
+    events = []
+    try:
+        with pytest.raises(ProviderError, match="tool-call budget"):
+            async for event in session.prompt("Work"):
+                events.append(event)
+        assert events[-1].type == "agent.execution_failed"
+        assert events[-1].payload["profile"] == "advisor"
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_rpc_idle_timeout_still_propagates_and_retains_failure_metadata(tmp_path: Path):
+    from carlo.provider import PiRpcSession
+    from types import MethodType
+    session = object.__new__(PiRpcSession)
+    session.profile = AgentProfile("advisor", "test/model", None, (), ())
+    session.session_id = "idle-job"
+    async def idle(self, message, *, images=()):
+        await asyncio.sleep(10)
+        yield None
+    session._prompt = MethodType(idle, session)
+    events = session.prompt("Work")
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(anext(events), .01)
+    assert session.last_job_event["type"] == "agent.execution_failed"
+    assert session.last_job_event["payload"]["error_type"] == "CancelledError"
+
+
+@pytest.mark.asyncio
+async def test_rpc_provider_error_preserves_output_and_records_failure():
+    from carlo.provider import PiRpcSession, ConversationEvent
+    session = object.__new__(PiRpcSession)
+    session.profile = AgentProfile("advisor", "test/model", None, (), ())
+    session.session_id, session.configuration, session._stderr = "rpc-error", None, b""
+    session._events = asyncio.Queue()
+    session._events.put_nowait(ConversationEvent("message_end", {"message": {
+        "role": "assistant", "stopReason": "error", "errorMessage": "provider rejected request", "content": [],
+    }}))
+    session._events.put_nowait(ConversationEvent("agent_end", {}))
+    async def command(*args, **kwargs): return {}
+    session._command = command
+    seen = []
+    with pytest.raises(ProviderError, match="provider rejected request"):
+        async for event in session.prompt("Work"):
+            seen.append(event)
+    assert any(event.type == "message_end" for event in seen)
+    assert seen[-1].type == "agent.execution_failed"
 
 
 def _resolved_model() -> ResolvedModel:
@@ -55,19 +189,19 @@ async def test_rpc_conversation_exposes_model_usage_for_task_rework_costs(tmp_pa
         "  print(json.dumps({'type': 'agent_end'}), flush=True)\n"
     )
     executable.chmod(0o755)
-    profile = AgentProfile('escalation', None, None, (), (), replace(_resolved_model(), pricing={'input': 2, 'output': 10, 'cacheRead': 0.1, 'cacheWrite': 2.5}, pricing_source='pi:openai'))
-    provider = PiProvider(str(executable), tmp_path / 'sessions')
+    profile = AgentProfile('advisor', None, None, (), (), replace(_resolved_model(), pricing={'input': 2, 'output': 10, 'cacheRead': 0.1, 'cacheWrite': 2.5}, pricing_source='pi:openai'))
+    provider = PiProvider(str(executable), tmp_path / 'sessions', runtime_builder=PiRuntimeSnapshotBuilder(tmp_path / 'runtime'))
     session = await provider.open_conversation(profile, str(tmp_path), 'discovery-cost-1')
     try:
         events = [event async for event in session.prompt('Diagnose')]
         usage = [event for event in events if event.type == 'model.usage']
         assert events[0].type == "agent.selected"
-        assert events[0].payload["profile"] == "escalation"
+        assert events[0].payload["profile"] == "advisor"
         assert events[0].payload["model"] == "qwen"
         assert "api_key" not in events[0].payload
         assert len(usage) == 1
         assert usage[0].payload['cost_usd'] == '0.007'
-        assert usage[0].payload['profile'] == 'escalation'
+        assert usage[0].payload['profile'] == 'advisor'
     finally:
         await session.close()
 
@@ -96,7 +230,7 @@ async def test_model_usage_is_emitted_once_and_survives_a_later_failure(tmp_path
         if event['type'] == 'tool_execution_start':
             raise ProviderError('Interrupted after model response')
 
-    provider = PiProvider(str(executable), tmp_path / 'sessions')
+    provider = PiProvider(str(executable), tmp_path / 'sessions', runtime_builder=PiRuntimeSnapshotBuilder(tmp_path / 'runtime'))
     with pytest.raises(ProviderError, match='Interrupted'):
         await provider.run(profile, 'Work', str(tmp_path), 'TST-1-implementation-1', capture)
     assert len(captured) == 1
@@ -432,13 +566,13 @@ async def test_pi_provider_resolves_project_boundary_in_successful_launch(
     )
 
     assert json.loads(result.output)["plan_markdown"] == "P"
-    assert seen == ["agent.selected", "agent_start", "tool_execution_start", "final"]
-    assert [event["type"] for event in result.events] == seen[1:]
+    assert seen == ["agent.selected", "agent_start", "tool_execution_start", "final", "agent.execution_completed"]
+    assert [event["type"] for event in result.events] == seen[1:-1]
     assert subprocess_cwds == [str(project.resolve())]
     argv = result.events[-1]["argv"]
     assert argv == [
         "--no-skills", "--mode", "json", "--print", "--approve", "--session-id", "CAR-1-plan-1",
-        "--session-dir", str(sessions), "--model", "openai/gpt-5",
+        "--session-dir", str(sessions), "--append-system-prompt", PROJECT_DELIVERY_PROMPT.read_text(), "--model", "openai/gpt-5",
         "--thinking", "high", "--tools", "read",
         "--skill", str(skill_root / "carlo-planning"),
         "--extension", str(Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs"),
@@ -745,7 +879,7 @@ def test_pi_provider_omits_unsandboxed_builtin_filesystem_tools(tmp_path: Path) 
         AgentProfile("implementation", None, None, ("read", "bash", "grep", "find", "ls"), ())
     )
 
-    assert arguments == ["--tools", "read,bash"]
+    assert arguments == ["--append-system-prompt", PROJECT_DELIVERY_PROMPT.read_text(), "--tools", "read,bash"]
 
 
 @pytest.mark.asyncio
@@ -943,6 +1077,7 @@ async def test_pi_provider_streams_a_persisted_rpc_conversation(tmp_path: Path) 
         "tool_execution_start",
         "tool_execution_end",
         "agent_end",
+        "agent.execution_completed",
     ]
     assert "".join(str(event.payload.get("delta", "")) for event in events) == "Repository inspected."
 
@@ -959,7 +1094,7 @@ async def test_pi_provider_streams_a_persisted_rpc_conversation(tmp_path: Path) 
     }
     assert state.raw["argv"] == [
         "--no-skills", "--mode", "rpc", "--approve", "--session-id", "discovery-42",
-        "--session-dir", str(sessions), "--model", "openai/gpt-5.6-sol",
+        "--session-dir", str(sessions), "--append-system-prompt", PROJECT_DELIVERY_PROMPT.read_text(), "--model", "openai/gpt-5.6-sol",
         "--thinking", "high", "--tools", "read,bash",
         "--skill", str(skill), "--extension", str(guard),
     ]
@@ -1005,7 +1140,7 @@ async def test_pi_rpc_accepts_resized_image_events_up_to_eight_mebibytes(
         )
     ]
 
-    assert [event.type for event in events] == ["agent.selected", "message_start", "agent_end"]
+    assert [event.type for event in events] == ["agent.selected", "message_start", "agent_end", "agent.execution_completed"]
     await session.close()
 
 

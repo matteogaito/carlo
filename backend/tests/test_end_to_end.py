@@ -13,7 +13,7 @@ from carlo.config import Settings
 from carlo.models import Base
 from carlo.orchestrator import ImplementationPipeline, Orchestrator
 from carlo.provider import AgentProfile, AgentResult
-from tests.fakes import add_managed_profiles
+from tests.fakes import add_managed_profiles, delivery_contract
 
 
 @pytest.mark.asyncio
@@ -46,7 +46,7 @@ async def test_goal_reaches_done_through_api_planning_worker_and_validation(
         )
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with factory() as session:
-        await add_managed_profiles(session, "plan", "technical-plan", "implementation", "escalation")
+        await add_managed_profiles(session, "plan", "technical-plan", "implementation", "advisor")
         await session.commit()
     await bootstrap_admin(factory, "admin", "admin-password")
 
@@ -86,6 +86,7 @@ async def test_goal_reaches_done_through_api_planning_worker_and_validation(
                                 } if "-technical-plan-" in session_id else {}),
                             }],
                             "validation_commands": [validation],
+                            "delivery": delivery_contract(validation),
                             "browser_validation": False,
                             "build_required": False,
                             "run_required": False,

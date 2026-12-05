@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .agent_activity import configuration_id, public_metadata
 from .provider import ResolvedModel, ResolvedPiPackage
 
 _SAFE_SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,200}\Z")
@@ -62,6 +63,8 @@ class PiRuntimeSnapshotBuilder:
         packages: tuple[ResolvedPiPackage, ...] = (),
         project: Path | None = None,
         read_paths: tuple[Path, ...] = (),
+        *,
+        execution_configuration: dict[str, Any] | None = None,
     ) -> PiRuntimeSnapshot:
         if not _SAFE_SESSION_ID.fullmatch(session_id):
             raise ValueError("invalid Pi session ID")
@@ -72,10 +75,40 @@ class PiRuntimeSnapshotBuilder:
         if agent_dir.is_symlink():
             raise ValueError("Pi runtime session must not be a symlink")
         agent_dir.mkdir(exist_ok=True)
+        if model.billing_mode == "subscription":
+            agent_dir.chmod(0o700)
+            shared_auth = Path(model.credential_path or "")
+            if not shared_auth.is_absolute() or shared_auth.is_symlink() or not shared_auth.is_file():
+                raise ValueError("subscription credential store is unavailable; reconnect in Settings")
+            if shared_auth.stat().st_mode & 0o077:
+                raise ValueError("subscription credential store must be private (0600)")
+            auth_link = agent_dir / "auth.json"
+            if auth_link.is_symlink():
+                if auth_link.resolve() != shared_auth.resolve():
+                    raise ValueError("subscription account changed for this session; start a new job")
+            elif auth_link.exists():
+                raise ValueError("unexpected session credential file")
+            else:
+                # Pi locks the resolved file, so concurrent jobs serialize rotating-token renewal.
+                auth_link.symlink_to(shared_auth)
 
         manifest_path = agent_dir / "manifest.json"
+        previous = None
         if manifest_path.is_file():
             previous = json.loads(manifest_path.read_text())
+            if execution_configuration is not None and "configuration" not in previous:
+                raise ValueError(
+                    "legacy Pi session lacks execution profile configuration; "
+                    "a new job/session is required"
+                )
+            if "configuration" in previous and (
+                execution_configuration is None
+                or previous["configuration_id"] != configuration_id(execution_configuration)
+            ):
+                raise ValueError(
+                    "execution profile changed for existing Pi session; "
+                    "a new job/session is required"
+                )
             previous_packages = tuple(
                 ResolvedPiPackage(
                     int(item["id"]),
@@ -87,24 +120,49 @@ class PiRuntimeSnapshotBuilder:
                 )
                 for item in previous.get("packages", [])
             )
-            current_sandbox = tuple(
-                package for package in packages if package.identity == "npm:pi-sandbox"
-            )
-            if current_sandbox:
-                packages = tuple(
-                    package
-                    for package in previous_packages
-                    if package.identity != "npm:pi-sandbox"
-                ) + current_sandbox
-            else:
-                packages = previous_packages
+            if execution_configuration is None:
+                current_sandbox = tuple(
+                    package for package in packages if package.identity == "npm:pi-sandbox"
+                )
+                if current_sandbox:
+                    packages = tuple(
+                        package
+                        for package in previous_packages
+                        if package.identity != "npm:pi-sandbox"
+                    ) + current_sandbox
+                else:
+                    packages = previous_packages
 
-        manifest = {
+        input_modalities = list(model.input_modalities)
+        if (
+            model.base_url.rstrip("/") == "https://api.openai.com/v1"
+            and model.external_id.startswith(("gpt-4", "gpt-5"))
+            and "image" not in input_modalities
+        ):
+            input_modalities.append("image")
+        environment = (
+            {"CARLO_PI_MODEL_API_KEY": model.api_key or "carlo-keyless"}
+            if model.billing_mode != "subscription" and (model.api_key or execution_configuration is not None) else {}
+        )
+        project_path = str(project.resolve(strict=True)) if project else "."
+        xcode_read_paths, xcode_write_paths = _xcode_sandbox_paths(project)
+        model_configuration = (execution_configuration or {}).get("model") or {}
+        manifest = public_metadata({
             "model_provider_id": model.model_provider_id,
             "available_model_id": model.available_model_id,
             "provider": model.provider_slug,
             "model": model.external_id,
+            "display_name": model.display_name,
+            "base_url": model_configuration.get("base_url", model.base_url),
+            "api": model.api,
+            "compatibility": model_configuration.get("compatibility", model.compatibility),
+            "reasoning": model.reasoning,
+            "sampling_params": model_configuration.get("sampling_params", model.sampling_params),
+            "input_modalities": input_modalities,
+            "pricing": model_configuration.get("pricing", model.pricing),
+            "pricing_source": model.pricing_source,
             "context_window": model.context_window,
+            "context_window_percent": model.context_window_percent,
             "max_tokens": model.max_tokens,
             "compaction": {
                 "enabled": model.compaction_enabled,
@@ -122,14 +180,43 @@ class PiRuntimeSnapshotBuilder:
                 }
                 for package in packages
             ],
-        }
-        input_modalities = list(model.input_modalities)
-        if (
-            model.base_url.rstrip("/") == "https://api.openai.com/v1"
-            and model.external_id.startswith(("gpt-4", "gpt-5"))
-            and "image" not in input_modalities
-        ):
-            input_modalities.append("image")
+        })
+        if execution_configuration is not None:
+            manifest["configuration"] = json.loads(json.dumps(execution_configuration))
+            manifest["configuration_id"] = configuration_id(execution_configuration)
+            manifest["runtime_resources"] = {
+                "project": project_path,
+                "read_paths": [str(path.resolve()) for path in read_paths],
+                "xcode": bool(xcode_read_paths),
+            }
+        else:
+            manifest["legacy"] = True
+        if previous is not None and execution_configuration is not None:
+            if previous != manifest or any(
+                not (agent_dir / filename).is_file()
+                for filename in (
+                    "models.json", "settings.json", "sandbox.json",
+                    *(("bin/carlo-command-runner.py",) if project is not None else ()),
+                    *(("bin/xcodebuild",) if xcode_read_paths else ()),
+                )
+            ):
+                raise ValueError(
+                    "execution profile or runtime resources changed for existing Pi session; "
+                    "a new job/session is required"
+                )
+            command_runner = agent_dir / "bin" / "carlo-command-runner.py"
+            if command_runner.is_file() and project is not None:
+                environment["CARLO_COMMAND_RUNNER"] = str(command_runner)
+                environment["CARLO_COMMAND_WATCHDOG_EVENTS"] = str(
+                    project.resolve() / ".carlo" / "command-watchdog" / f"{session_id}.jsonl"
+                )
+            xcodebuild = agent_dir / "bin" / "xcodebuild"
+            if xcodebuild.is_file():
+                environment["PATH"] = f"{xcodebuild.parent}{os.pathsep}{os.environ.get('PATH', '')}"
+            return PiRuntimeSnapshot(
+                agent_dir, f"{model.provider_slug}/{model.external_id}", environment,
+                previous, previous_packages,
+            )
         self._write_json(
             agent_dir / "models.json",
             {
@@ -137,9 +224,9 @@ class PiRuntimeSnapshotBuilder:
                     model.provider_slug: {
                         "baseUrl": model.base_url,
                         "api": model.api,
-                        "apiKey": "$CARLO_PI_MODEL_API_KEY"
-                        if model.api_key
-                        else "carlo-keyless",
+                        **({} if model.billing_mode == "subscription" else {"apiKey": "$CARLO_PI_MODEL_API_KEY"
+                        if model.api_key or execution_configuration is not None
+                        else "carlo-keyless"}),
                         "compat": model.compatibility,
                         "models": [
                             {
@@ -180,13 +267,8 @@ class PiRuntimeSnapshotBuilder:
                 }
             },
         )
-        project_path = str(project.resolve(strict=True)) if project else "."
         gitconfig_paths = [str(Path.home() / ".gitconfig")] if project else []
         temporary_paths = [str(Path(tempfile.gettempdir()).resolve())] if project else []
-        xcode_read_paths, xcode_write_paths = _xcode_sandbox_paths(project)
-        environment = (
-            {"CARLO_PI_MODEL_API_KEY": model.api_key} if model.api_key else {}
-        )
         command_bin: Path | None = None
         if project is not None:
             command_bin = agent_dir / "bin"
@@ -237,6 +319,8 @@ class PiRuntimeSnapshotBuilder:
                         "/private/tmp",
                         "/Volumes",
                         "/usr/local/var/carlo",
+                        str(self.root.parent / "pi-subscriptions"),
+                        *([str(Path(model.credential_path).parent.parent)] if model.credential_path else []),
                     ],
                     "allowRead": [
                         project_path,
@@ -247,7 +331,8 @@ class PiRuntimeSnapshotBuilder:
                         *(str(Path(package.artifact_path).resolve()) for package in packages),
                     ],
                     "allowWrite": [project_path, *temporary_paths, *xcode_write_paths],
-                    "denyWrite": [".pi/sandbox.json"],
+                    "denyWrite": [".pi/sandbox.json", str(self.root.parent / "pi-subscriptions"),
+                                  *([str(Path(model.credential_path).parent.parent)] if model.credential_path else [])],
                 },
             },
         )

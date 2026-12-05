@@ -33,6 +33,16 @@ For Discovery, the conversation is the primary surface. On desktop use list / ch
 - Prefer native controls and CSS over new UI dependencies.
 - Validate responsive behavior and the relevant flow in a real browser.
 
+## Localization
+
+Follow the localization standard in `carlo-runtime`. For CARLO web specifically,
+use `frontend/src/i18n.tsx` and `frontend/src/locales/{en,it}.json`: detect browser
+language, fall back to English, and preserve the user's explicit browser-local
+choice. Do not mix translated UI with new hardcoded copy, including aria labels.
+Keep rich interpolation as React nodes; translation files must not inject HTML.
+Run the locale check and relevant UI tests, and inspect both languages at narrow
+widths. Other projects retain their own agreed languages and native locale formats.
+
 ## Check before finishing
 
 - The page reads clearly in grayscale.

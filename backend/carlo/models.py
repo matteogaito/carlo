@@ -308,7 +308,7 @@ class PiRuntimeSettings(TimestampMixin, Base):
     reserve_percent: Mapped[int] = mapped_column(Integer, default=10)
     keep_recent_percent: Mapped[int] = mapped_column(Integer, default=20)
     default_packages: Mapped[list[str]] = mapped_column(
-        JSONB, default=lambda: ["superpowers", "ponytail"]
+        JSONB, default=lambda: ["ponytail"]
     )
     default_skills: Mapped[list[str]] = mapped_column(JSONB, default=list)
 
@@ -357,6 +357,9 @@ class AgentProfile(TimestampMixin, Base):
     default_skills: Mapped[list[str]] = mapped_column(JSONB, default=list)
     default_packages: Mapped[list[str]] = mapped_column(JSONB, default=list)
     context_policy: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    execution_policy: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, default=dict, server_default="{}",
+    )
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     available_model_id: Mapped[int | None] = mapped_column(
         ForeignKey("available_models.id", ondelete="RESTRICT")

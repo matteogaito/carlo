@@ -15,7 +15,7 @@ from carlo.domain import TaskStage, TaskStatus
 from carlo.models import AgentProfile, Base, Discovery, DiscoveryTurn, PlanRevision, Project, Task
 from carlo.planning import PlanPayload, proposal_source
 from carlo.model_usage import record_discovery_usage
-from tests.fakes import FakeProvider
+from tests.fakes import FakeProvider, delivery_contract
 
 
 def package(title: str, path: str, position: int) -> dict:
@@ -38,6 +38,7 @@ def feature_task(title: str, position: int) -> dict:
 
 def full_metadata(tasks: list[dict]) -> dict:
     return {
+        "delivery": delivery_contract("pytest -q"),
         "implementation_tasks": tasks, "skills": [], "implementation_phases": [item["title"] for item in tasks],
         "validation_commands": ["pytest -q"], "browser_validation": False, "build_required": False,
         "run_required": False, "deployment_expected": False, "risk_flags": [], "affected_areas": [],
@@ -151,14 +152,14 @@ async def test_discovery_chat_task_handoff_and_close(tmp_path: Path) -> None:
                         "megaprompt": "Implement CSV import using src/ingest.py.",
                         "depends_on": [], "brief_markdown": "# Brief\nReuse ingestion.",
                         "plan_markdown": "# Plan\nImplement CSV parsing, then test it.",
-                            "metadata": {"skills": [], "implementation_tasks": [feature_task("Implement parsing", 0), feature_task("Validate imports", 1)], "implementation_phases": ["Implement parsing", "Validate imports"], "validation_commands": ["pytest -q"], "browser_validation": False, "build_required": False, "run_required": False, "deployment_expected": False, "risk_flags": [], "affected_areas": ["src/ingest.py"]},
+                            "metadata": {"delivery": delivery_contract("pytest -q"), "skills": [], "implementation_tasks": [feature_task("Implement parsing", 0), feature_task("Validate imports", 1)], "implementation_phases": ["Implement parsing", "Validate imports"], "validation_commands": ["pytest -q"], "browser_validation": False, "build_required": False, "run_required": False, "deployment_expected": False, "risk_flags": [], "affected_areas": ["src/ingest.py"]},
                     },
                     {
                         "id": "ui", "title": "Add import UI",
                         "megaprompt": "Add the CSV import UI after the backend.",
                         "depends_on": ["csv"], "brief_markdown": "# Brief\nUse the existing UI.",
                         "plan_markdown": "# Plan\nAdd and browser-test the import flow.",
-                        "metadata": {"skills": [], "implementation_tasks": [
+                        "metadata": {"delivery": delivery_contract("npm test"), "skills": [], "implementation_tasks": [
                                 feature_task("Add import UI", 0),
                         ], "implementation_phases": ["Add import UI"], "validation_commands": ["npm test"], "browser_validation": True, "build_required": True, "run_required": True, "deployment_expected": False, "risk_flags": [], "affected_areas": ["frontend"]},
                     },
@@ -406,6 +407,8 @@ async def test_rework_chat_applies_a_task_level_fix(tmp_path: Path) -> None:
 
         async with factory() as session:
             record = await session.get(Discovery, discovery_id)
+            profile = await session.get(AgentProfile, record.profile_id)
+            assert profile.name == "advisor"
             record.state = {
                 "fix_proposal": {
                     "action": "revise_task",

@@ -1,7 +1,7 @@
 UV_CACHE_DIR ?= /tmp/carlo-uv-cache
 export UV_CACHE_DIR
 
-.PHONY: install migrate bootstrap-admin build prod-check prod-api api worker ui test deploy status logs stop undeploy
+.PHONY: install migrate bootstrap-admin build prod-check prod-api api worker ui test deploy status logs stop undeploy mac-check
 
 install:
 	cd backend && uv sync
@@ -18,6 +18,9 @@ build:
 
 prod-check:
 	cd backend && uv run python -m carlo.production
+
+mac-check:
+	cd backend && uv run python -c 'from carlo.production import report_macos_ui_automation; raise SystemExit(0 if report_macos_ui_automation() else 1)'
 
 prod-api: build prod-check
 	cd backend && uv run uvicorn carlo.main:app --log-config logging.ini --host "$${CARLO_BIND_HOST:-127.0.0.1}" --port "$${CARLO_PORT:-8000}"

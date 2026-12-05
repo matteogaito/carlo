@@ -2,6 +2,36 @@ from carlo import models
 from carlo.models import AgentProfile, ModelProvider, PiRuntimeSettings
 
 
+def test_profile_execution_policy_migration_preserves_existing_profiles() -> None:
+    import importlib.util
+    from pathlib import Path
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from sqlalchemy import create_engine, text
+
+    path = Path(__file__).parents[1] / "alembic/versions/a8b9c0d1e2f3_profile_execution_policy.py"
+    spec = importlib.util.spec_from_file_location("profile_execution_policy_migration", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    assert migration.down_revision == "f7a8b9c0d1e2"
+    engine = create_engine("postgresql+psycopg:///carlo_test")
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("CREATE TEMP TABLE agent_profiles (id integer PRIMARY KEY, name text) ON COMMIT DROP"))
+            connection.execute(text("INSERT INTO agent_profiles VALUES (1, 'implementation')"))
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.upgrade()
+            assert connection.execute(text("SELECT name, execution_policy FROM agent_profiles")).one() == ("implementation", {})
+            connection.execute(text("INSERT INTO agent_profiles (id, name) VALUES (2, 'plan')"))
+            assert connection.execute(text("SELECT execution_policy FROM agent_profiles WHERE id = 2")).scalar_one() == {}
+            with Operations.context(MigrationContext.configure(connection)):
+                migration.downgrade()
+            assert connection.execute(text("SELECT name FROM agent_profiles ORDER BY id")).scalars().all() == ["implementation", "plan"]
+    finally:
+        engine.dispose()
+
+
 def test_task_model_removal_preserves_only_current_expert_handoffs() -> None:
     import importlib.util
     from pathlib import Path

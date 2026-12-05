@@ -17,6 +17,8 @@ test("blocks the next tool before it executes", () => {
     block: true, reason: "Carlo tool-call budget exceeded (2)",
   });
   assert.equal(aborted, true);
+  handlers.agent_start();
+  assert.equal(handlers.tool_call(call), undefined);
 });
 
 test("caps bash deadlines and wraps without replacing the sandbox tool", () => {

@@ -40,3 +40,12 @@ def test_revision_still_rejects_paths_outside_the_project(path):
 def test_malformed_revision_is_rejected():
     with pytest.raises(ValueError):
         work_package_changes(package(), {"objective": "Missing work contract"})
+
+
+def test_read_only_change_error_identifies_the_conflicting_file():
+    original = package()
+    revised = {**original,
+               "files": [*original["files"], {"path": "tests/navigation.swift", "mode": "read_only", "reason": "Inspect"}],
+               "changes": {**original["changes"], "tests/navigation.swift": "Possibly edit"}}
+    with pytest.raises(ValueError, match="read_only.*tests/navigation.swift"):
+        work_package_changes(original, revised)

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from carlo.domain import TaskStage, TaskStatus
 from carlo.api import approve_plan_revision
+from tests.fakes import delivery_contract
 from carlo.models import (
     ActionRun,
     Base,
@@ -326,6 +327,7 @@ async def test_plan_approval_sends_one_summary_for_54_created_tasks(factory) -> 
         project = Project(name="Test", key="TST", repository_path="/tmp/repo", next_task_sequence=2)
         parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Build", status=TaskStatus.NOT_READY, stage=TaskStage.AWAITING_APPROVAL)
         plan = PlanRevision(task=parent, revision=1, brief_markdown="Brief", plan_markdown="Plan", metadata_json={
+            "delivery": delivery_contract("true"), "validation_commands": ["true"],
             "implementation_tasks": [
                 {"id": f"feature-{position}", "title": f"Feature {position}", "position": position, "objective": "Implement feature", "done_when": ["Checks pass"]}
                 for position in range(54)

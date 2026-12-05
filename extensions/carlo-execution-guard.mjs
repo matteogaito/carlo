@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 export default function (pi, options = {}) {
   const maxToolCalls = options.maxToolCalls ?? Number(process.env.CARLO_MAX_TOOL_CALLS || Infinity);
   let calls = 0;
+  pi.on("agent_start", () => { calls = 0; });
   pi.on("tool_call", (event, context) => {
     if (++calls > maxToolCalls) {
       process.stderr.write("CARLO_TOOL_BUDGET_EXCEEDED\n");

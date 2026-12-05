@@ -77,16 +77,20 @@ def test_handoff_budget_includes_brief_and_contract_without_truncation(tmp_path:
     assert error.value.estimated_tokens > 100
 
 
-def test_handoff_rejects_project_escape_and_missing_required_files(tmp_path: Path) -> None:
-    external = tmp_path.parent / "external.txt"
-    external.write_text("secret")
+@pytest.mark.parametrize("mode", ["read_only", "edit", "create"])
+@pytest.mark.parametrize("directory", [False, True])
+def test_handoff_rejects_project_escape(tmp_path: Path, mode: str, directory: bool) -> None:
+    external = tmp_path.parent / f"{tmp_path.name}-external"
+    if directory:
+        external.mkdir(exist_ok=True)
+    else:
+        external.write_text("secret")
     (tmp_path / "link.txt").symlink_to(external)
     with pytest.raises(ContextPackError, match="outside"):
-        build_context_pack(tmp_path, package([{"path": "link.txt", "mode": "edit", "reason": "Parser"}]), max_tokens=32_000)
-    with pytest.raises(ContextPackError, match="missing"):
-        build_context_pack(tmp_path, package([{"path": "missing.py", "mode": "edit", "reason": "Parser"}]), max_tokens=32_000)
-    result = build_context_pack(tmp_path, package([{"path": "new.swift", "mode": "create", "reason": "New file", "symbols": ["NewActor"]}]), max_tokens=32_000)
-    assert "NewActor" in result and "new.swift" in result
+        build_context_pack(tmp_path, package([
+            {"path": "link.txt", "mode": mode, "reason": "Parser"},
+            {"path": "new.py", "mode": "create", "reason": "Implementation"},
+        ]), max_tokens=32_000)
 
 
 def test_duplicate_files_are_rejected(tmp_path: Path) -> None:
@@ -95,21 +99,25 @@ def test_duplicate_files_are_rejected(tmp_path: Path) -> None:
         build_context_pack(tmp_path, package([entry, entry]), max_tokens=32_000)
 
 
-def test_retry_allows_removed_edits_but_preserves_path_and_read_only_checks(tmp_path: Path) -> None:
-    item = package([{"path": "removed.py", "mode": "edit", "reason": "Remove obsolete code"}])
-    assert "removed.py" in build_context_pack(tmp_path, item, max_tokens=32_000, allow_missing_edits=True)
-    with pytest.raises(ContextPackError, match="missing"):
-        build_context_pack(tmp_path, package([
-            {"path": "contract.py", "mode": "read_only", "reason": "Contract"},
+@pytest.mark.parametrize("mode", ["read_only", "edit", "create"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_pi_owns_path_existence_and_type_checks(tmp_path: Path, monkeypatch, mode: str, exists: bool) -> None:
+    directory = tmp_path / "src" / "dimmela" / "migrations"
+    if exists:
+        directory.mkdir(parents=True)
+
+    def unexpected_check(*args, **kwargs):
+        raise AssertionError("Carlo must leave filesystem inspection to Pi")
+
+    with monkeypatch.context() as checks:
+        for method in ("exists", "is_file", "is_dir"):
+            checks.setattr(Path, method, unexpected_check)
+        result = build_context_pack(tmp_path, package([
+            {"path": "src/dimmela/migrations", "mode": mode, "reason": "Inspect migration chain"},
             {"path": "new.py", "mode": "create", "reason": "Implementation"},
-        ]), max_tokens=32_000, allow_missing_edits=True)
-    external = tmp_path.parent / "retry-external.py"
-    external.write_text("secret")
-    (tmp_path / "escape.py").symlink_to(external)
-    with pytest.raises(ContextPackError, match="outside"):
-        build_context_pack(tmp_path, package([
-            {"path": "escape.py", "mode": "edit", "reason": "Invalid path"},
-        ]), max_tokens=32_000, allow_missing_edits=True)
+        ]), max_tokens=32_000)
+    assert f"src/dimmela/migrations ({mode};" in result
+    assert "Check path existence and file or directory types with your tools" in result
 
 
 def test_legacy_package_is_refused_with_regeneration_instruction(tmp_path: Path) -> None:

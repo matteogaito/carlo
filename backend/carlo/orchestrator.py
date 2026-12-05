@@ -46,11 +46,12 @@ from .provider import AgentProfile, AgentResult, CodingAgentProvider, ContextLim
 from .context_pack import ContextPackBudgetExceeded, ContextPackError, build_context_pack
 from .execution_telemetry import ExecutionTelemetry, ToolBudgetExceeded
 from .model_usage import record_model_usage
-from .agent_activity import record_agent_selection
-from .provider import PiProvider
+from .agent_activity import record_agent_selection, record_agent_event
+from .provider import PiProvider, ExecutionBudgetExceeded
 from .planning import FeatureTask, ImplementationTask, Planner, PlanningError, PlanningQuestion, PlanningRequest
 from .work_package_escalation import work_package_changes
 from .task_start import ensure_parent_start
+from .xcode_validation import prepare_capture, read_results, result_summary
 from .api import _planning_activity, work_package_example
 
 IMPLEMENTATION_LOCK = 1_128_352_847
@@ -68,21 +69,31 @@ def _validation_command_key(command: str) -> str:
         return command
 
 
-async def _terminate_validation(process: asyncio.subprocess.Process) -> None:
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        await asyncio.wait_for(process.wait(), 5)
-    except TimeoutError:
-        pass
-    # The group may still contain children even after its leader exits.
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    await process.wait()
+class ValidationCleanupError(RuntimeError):
+    """The validation leader is still running after bounded cleanup."""
+
+
+async def _terminate_validation(process: asyncio.subprocess.Process) -> list[str]:
+    warnings = []
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(process.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError as error:
+            warnings.append(f"{sig.name} denied for validation process group {process.pid}: {error}")
+            if process.returncode is None:
+                try:
+                    process.send_signal(sig)
+                except ProcessLookupError:
+                    pass
+                except PermissionError as error:
+                    warnings.append(f"{sig.name} denied for validation process {process.pid}: {error}")
+        try:
+            await asyncio.wait_for(process.wait(), 5)
+        except TimeoutError:
+            pass
+    return warnings
 
 
 def _json_object(output: str, *required_keys: str) -> dict[str, Any]:
@@ -121,6 +132,17 @@ class ValidationBatch:
     summary: str
 
 
+def _validation_feedback(runs: list[dict]) -> str:
+    failed = [run for run in runs if run["exit_code"] not in (None, 0)]
+    selected = failed or runs
+    allowance = max(300, 6000 // max(1, len(selected)))
+    return "\n\n".join(
+        f"Command: {run['command']}\nExit code: {run['exit_code']} · {run['classification']}\n"
+        f"Log: {run.get('artifact_path') or 'Not recorded'}\n{run['summary'][-allowance:]}"
+        for run in selected
+    )
+
+
 class Orchestrator:
     def __init__(
         self,
@@ -144,6 +166,9 @@ class Orchestrator:
                     return None
                 try:
                     outcome = await self.runner(task_id)
+                except ExecutionBudgetExceeded:
+                    await self._finish(task_id, "blocked")
+                    return task_id
                 except ContextLimitError as error:
                     await self._context_limit(task_id, error)
                     await self._finish(task_id, "failed")
@@ -153,6 +178,9 @@ class Orchestrator:
                     await self._finish(task_id, "failed")
                     return task_id
                 except TaskStopRequested:
+                    return task_id
+                except ValidationCleanupError as error:
+                    await self._finish(task_id, "blocked", reason=str(error))
                     return task_id
                 except Exception as error:
                     interruptions = await self._interrupt(task_id, error)
@@ -292,7 +320,7 @@ class Orchestrator:
         )
         return not blocked_ahead
 
-    async def _finish(self, task_id: str, outcome: str) -> None:
+    async def _finish(self, task_id: str, outcome: str, *, reason: str | None = None) -> None:
         async with self.session_factory() as session:
             task = await session.scalar(select(Task).where(Task.id == task_id).with_for_update())
             if task is None:
@@ -354,7 +382,7 @@ class Orchestrator:
                 task.stage = TaskStage.BLOCKED
                 event_type = "execution.failed"
             task.version += 1
-            session.add(Event(task=task, type=event_type, payload={"outcome": outcome}))
+            session.add(Event(task=task, type=event_type, payload={"outcome": outcome, **({"reason": reason} if reason else {})}))
             await self._sync_parent(session, task)
             await session.commit()
 
@@ -565,7 +593,12 @@ class ImplementationPipeline:
 
         previous: ValidationSnapshot | None = None
         history: list[AttemptSignal] = list(prior_history or [])
-        strategy = "approved_plan"
+        decision = await self._coding_decision(task_id)
+        strategy = str(decision.payload.get("strategy", "approved_plan")) if decision else "approved_plan"
+        if decision and decision.type in {"advisor.worker_selected", "escalation.agent_selected"}:
+            focused_retry = True
+            validation_feedback = await self._latest_validation_feedback(task_id)
+            retry_feedback = f"Advisor diagnosis: {decision.payload.get('reason', '')}\nAdvisor strategy: {strategy}\n{validation_feedback or ''}"
         if task.stage == TaskStage.VALIDATING:
             async with self.session_factory() as session:
                 interrupted = await session.scalar(
@@ -603,18 +636,31 @@ class ImplementationPipeline:
                     return await self.run(task_id, [])
                 return "validated"
             previous = recovered.snapshot
-            retry_feedback = recovered.summary[-6_000:]
+            retry_feedback = recovered.summary
             focused_retry = True
+        coding_profile_id = await self._coding_profile_id(task_id, implementation, coder_expert)
+        selected_profile = await self._resolve_profile(coding_profile_id)
+        policy = selected_profile.execution_policy
         start = await self._next_attempt_number(task_id)
         attempts_used = max(0, start - 1 - previous_cycle_attempt)
         attempts_left = max(0, self.max_attempts - attempts_used)
         had_attempt_capacity = attempts_left > 0
+        resume_advisor = None
         async with self.session_factory() as session:
+            if focused_retry and task.parent_task_id and start == previous_cycle_attempt + 1:
+                review = await session.scalar(select(Escalation).where(
+                    Escalation.task_id == task_id, Escalation.reason == "work_package",
+                ).order_by(Escalation.id.desc()).limit(1))
+                retry = await session.scalar(select(Event).where(
+                    Event.task_id == task_id, Event.type == "task.retry.started",
+                ).order_by(Event.sequence.desc()).limit(1))
+                if review and retry and review.status == "failed" and plan.created_at <= review.created_at <= retry.created_at:
+                    resume_advisor = {"review_id": review.id, "error": review.diagnosis or "Invalid Advisor response"}
             latest_revision = await session.scalar(
                 select(Event)
                 .where(
                     Event.task_id == task_id,
-                    Event.type.in_(("escalation.package_revised", "planning.technical.slice_advanced")),
+                    Event.type.in_(("escalation.package_revised", "escalation.agent_selected", "advisor.worker_selected", "planning.technical.slice_advanced")),
                 )
                 .order_by(Event.sequence.desc())
                 .limit(1)
@@ -635,8 +681,18 @@ class ImplementationPipeline:
         productive_attempts_used = sum(
             outcome != "budget_exceeded" for outcome in cycle_outcomes
         )
+        if "max_attempts" in policy:
+            async with self.session_factory() as session:
+                profile_outcomes = list(await session.scalars(select(Attempt.outcome).where(
+                    Attempt.task_id == task_id, Attempt.profile_id == coding_profile_id,
+                    Attempt.number > local_cycle_attempt,
+                )))
+            attempts_left = max(0, policy["max_attempts"] - len(profile_outcomes))
+            productive_attempts_used = sum(outcome != "budget_exceeded" for outcome in profile_outcomes)
+            had_attempt_capacity = attempts_left > 0
+        productive_limit = policy.get("max_attempts", 3)
         productive_attempts_left = (
-            min(attempts_left, max(0, 3 - productive_attempts_used))
+            min(attempts_left, max(0, productive_limit - productive_attempts_used))
             if task.parent_task_id is not None else attempts_left
         )
         consecutive_budget_overruns = 0
@@ -644,6 +700,13 @@ class ImplementationPipeline:
             if outcome != "budget_exceeded":
                 break
             consecutive_budget_overruns += 1
+        if resume_advisor:
+            attempts_left = productive_attempts_left = 0
+            had_attempt_capacity = True
+            async with self.session_factory() as session:
+                await self._require_running(session, task_id)
+                session.add(Event(task_id=task_id, type="advisor.review_resumed", payload=resume_advisor))
+                await session.commit()
         packages = plan.metadata_json.get("implementation_tasks", [])
         recovery_checkpoint: str | None = None
         number = start
@@ -662,6 +725,20 @@ class ImplementationPipeline:
                     ) if isinstance(resource, str)
                 ),
             )
+            changed_profile = coding_profile_id != selected_profile.profile_id
+            selected_profile = implementation_profile
+            policy = implementation_profile.execution_policy
+            if "max_attempts" in policy:
+                async with self.session_factory() as session:
+                    assigned_attempts = int(await session.scalar(select(func.count(Attempt.id)).where(
+                        Attempt.task_id == task_id, Attempt.profile_id == coding_profile_id,
+                        Attempt.number > local_cycle_attempt,
+                    )) or 0)
+                attempts_left = max(0, policy["max_attempts"] - assigned_attempts)
+            elif changed_profile:
+                attempts_left = max(0, self.max_attempts - (number - 1 - previous_cycle_attempt))
+            if attempts_left <= 0:
+                break
             await self._record_model_runtime(task_id, model_runtime_evidence(implementation_profile))
             model = implementation_profile.resolved_model
             pack_budget = self.context_pack_budget_tokens or (
@@ -688,6 +765,8 @@ class ImplementationPipeline:
                     if not isinstance(packages, list) or len(packages) != 1:
                         raise ContextPackError("subtask has no single complete work package; replan required")
                     context_brief = plan.brief_markdown
+                    if plan.metadata_json.get("delivery"):
+                        context_brief += "\n\nApproved delivery:\n" + json.dumps(plan.metadata_json["delivery"], ensure_ascii=False)
                     if plan.metadata_json.get("feature_task"):
                         context_brief += (
                             f"\n\nTechnical evidence:\n{plan.metadata_json.get('technical_brief', '')}"
@@ -700,7 +779,6 @@ class ImplementationPipeline:
                         worktree.path, packages[0],
                         max_tokens=pack_budget,
                         brief=context_brief,
-                        allow_missing_edits=is_recovery_attempt or focused_retry,
                     )
                     if not is_recovery_attempt and not focused_retry:
                         runtime_instruction = f"Current strategy: {strategy}"
@@ -721,10 +799,13 @@ class ImplementationPipeline:
             meter = None
             if task.parent_task_id is not None:
                 package = packages[0]
+                hard_limit = implementation_profile.execution_policy.get("max_tool_calls", 200)
+                soft_limit = min(100, hard_limit - 1)
                 meter = ExecutionTelemetry(
                     worktree.path,
                     {file["path"] for file in package["files"]},
-                    package.get("budget", {}).get("max_tool_calls", 30),
+                    min(package.get("budget", {}).get("max_tool_calls", 30), max(1, soft_limit)),
+                    soft_tool_calls=soft_limit, hard_tool_calls=hard_limit,
                 )
             step_handler = self._pi_step_handler(task_id)
 
@@ -735,7 +816,7 @@ class ImplementationPipeline:
                     meter.observe(event)
                     if not was_soft and meter.soft_budget_exceeded:
                         await self._record_soft_tool_budget(
-                            task_id, current_number, meter.tool_calls, meter.estimated_tool_calls
+                            task_id, current_number, meter.tool_calls, meter.estimated_tool_calls, meter.soft_tool_calls
                         )
                     for path in meter.outside_reads[old_reads:]:
                         await self._record_outside_read(task_id, current_number, path)
@@ -743,14 +824,20 @@ class ImplementationPipeline:
 
             try:
                 args = (implementation_profile, instruction, str(worktree.path), provider_session_id)
-                if meter is not None and isinstance(self.provider, PiProvider):
+                if isinstance(self.provider, PiProvider):
                     result = await self.provider.run(
                         *args, on_event=on_event,
-                        max_tool_calls=meter.hard_tool_calls,
+                        max_tool_calls=meter.hard_tool_calls if meter else None,
                         request_diagnostics=self.request_diagnostics,
+                        retry=current_number > local_cycle_attempt + 1,
                     )
                 else:
                     result = await self.provider.run(*args, on_event=on_event)
+            except ExecutionBudgetExceeded as error:
+                await self._mark_attempt_outcome(task_id, attempt_id, "policy_budget_exceeded", str(error))
+                if meter is not None:
+                    await self._record_session_metrics(task_id, current_number, meter.summary("policy_budget_exceeded"))
+                return "blocked"
             except ToolBudgetExceeded as error:
                 await self._mark_attempt_outcome(task_id, attempt_id, "budget_exceeded", str(error))
                 if meter is not None:
@@ -849,31 +936,35 @@ class ImplementationPipeline:
                 )
                 await self._set_checkpoint(task_id, checkpoint)
             previous = batch.snapshot
-            retry_feedback = batch.summary[-6_000:]
+            retry_feedback = batch.summary
             focused_retry = True
             stalled = detect_stall(history)
             if stalled and task.parent_task_id is None:
                 root_count = await self._escalation_count(task_id)
-                strategy = await self._escalate(
-                    task,
-                    plan,
-                    await self._resolve_profile(escalation.id),
-                    worktree,
-                    stalled.reason,
-                    history,
-                    batch,
-                )
-                if root_count >= 1 and coder_expert is not None:
-                    await self._select_expert(task_id, coder_expert)
+                if root_count < policy.get("max_escalations", self.max_escalations):
+                    strategy = await self._escalate(
+                        task,
+                        plan,
+                        await self._resolve_profile(escalation.id),
+                        worktree,
+                        stalled.reason,
+                        history,
+                        batch,
+                        coder_expert=coder_expert,
+                    )
+                    if strategy is None:
+                        return "blocked"
+                    return await self.run(task_id, history)
             await self._set_stage(task_id, TaskStage.IMPLEMENTING)
         if task.parent_task_id is not None and (
             had_attempt_capacity or productive_attempts_used or consecutive_budget_overruns
         ):
             count = await self._work_package_escalation_count(task_id)
-            if count < self.max_escalations:
+            if count < policy.get("max_escalations", self.max_escalations):
                 outcome = await self._escalate_work_package(
                     task, plan, await self._resolve_profile(escalation.id), worktree, packages[0],
-                    detect_stall(history).reason if detect_stall(history) else "local_attempts_exhausted", history,
+                    f"Retry failed Advisor response: {resume_advisor['error']}" if resume_advisor
+                    else detect_stall(history).reason if detect_stall(history) else "local_attempts_exhausted", history,
                     escalation_count=count, coder_expert=coder_expert,
                 )
                 if outcome == "retry":
@@ -885,6 +976,17 @@ class ImplementationPipeline:
                     return "blocked" if replanned == "blocked" else "failed"
                 if outcome == "blocked":
                     return "blocked"
+            else:
+                async with self.session_factory() as session:
+                    session.add(Event(task_id=task.id, type="execution.retry_limit_reached", payload={
+                        "profile": selected_profile.name,
+                        "advisor_reviews": count,
+                        "advisor_limit": policy.get("max_escalations", self.max_escalations),
+                        "reason": f"Execution attempts were unsuccessful. Advisor consultation limit reached "
+                                  f"({count}/{policy.get('max_escalations', self.max_escalations)}); "
+                                  "no further Advisor review was requested.",
+                    }))
+                    await session.commit()
         return "failed"
 
     async def _restore_for_technical_replan(
@@ -969,6 +1071,7 @@ class ImplementationPipeline:
         ))
         handoff = json.dumps({
             "approved_parent_brief": feature_plan.brief_markdown,
+            "approved_delivery": feature_plan.metadata_json.get("delivery"),
             "approved_feature": feature.model_dump(),
             "verified_predecessors": verified_predecessors,
             "user_answer": answer.payload if answer else None,
@@ -1008,6 +1111,10 @@ class ImplementationPipeline:
 
         async def publish(provider_event: dict[str, Any]) -> None:
             nonlocal last_response_event
+            if provider_event.get("type") in {"agent.execution_completed", "agent.execution_failed"}:
+                async with self.session_factory() as session:
+                    await record_agent_event(session, task.id, provider_event)
+                return
             if provider_event.get("type") == "agent.selected":
                 async with self.session_factory() as session:
                     await record_agent_selection(session, task.id, provider_event["payload"])
@@ -1178,26 +1285,28 @@ class ImplementationPipeline:
                 query = query.where(Escalation.created_at >= retry)
             return int(await session.scalar(query) or 0)
 
-    async def _latest_validation_feedback(self, task_id: str) -> str | None:
+    async def _latest_failed_validations(self, task_id: str) -> list[ValidationRun]:
         async with self.session_factory() as session:
-            latest_verified = await session.scalar(
-                select(func.coalesce(func.max(Attempt.number), 0)).where(
-                    Attempt.task_id == task_id, Attempt.outcome == "verified"
-                )
-            )
-            run = await session.scalar(
-                select(ValidationRun)
-                .join(Attempt, ValidationRun.attempt_id == Attempt.id)
-                .where(
-                    ValidationRun.task_id == task_id,
-                    ValidationRun.exit_code != 0,
-                    Attempt.task_id == task_id,
-                    Attempt.number > latest_verified,
-                )
-                .order_by(ValidationRun.id.desc())
-                .limit(1)
-            )
-        return run.summary[-6_000:] if run and run.summary else None
+            latest_verified = await session.scalar(select(func.coalesce(func.max(Attempt.number), 0)).where(
+                Attempt.task_id == task_id, Attempt.outcome == "verified",
+            ))
+            latest = await session.scalar(select(ValidationRun).join(Attempt, ValidationRun.attempt_id == Attempt.id).where(
+                ValidationRun.task_id == task_id, ValidationRun.exit_code != 0,
+                Attempt.number > latest_verified,
+            ).order_by(ValidationRun.id.desc()).limit(1))
+            if latest is None:
+                return []
+            return list(await session.scalars(select(ValidationRun).where(
+                ValidationRun.task_id == task_id, ValidationRun.attempt_id == latest.attempt_id,
+                ValidationRun.exit_code != 0,
+            ).order_by(ValidationRun.id)))
+
+    async def _latest_validation_feedback(self, task_id: str) -> str | None:
+        runs = await self._latest_failed_validations(task_id)
+        return _validation_feedback([
+            {"command": run.command, "exit_code": run.exit_code, "classification": run.classification,
+             "summary": run.summary, "artifact_path": run.artifact_path} for run in runs
+        ]) if runs else None
 
     async def _escalation_count(self, task_id: str) -> int:
         async with self.session_factory() as session:
@@ -1205,35 +1314,79 @@ class ImplementationPipeline:
                 Escalation.task_id == task_id,
             )) or 0)
 
-    async def _coding_profile_id(
-        self, task_id: str, implementation: AgentProfileRecord,
-        coder_expert: AgentProfileRecord | None,
-    ) -> int:
+    async def _coding_decision(self, task_id: str) -> Event | None:
         async with self.session_factory() as session:
-            routing = await session.scalar(select(Event).where(
+            return await session.scalar(select(Event).where(
                 Event.task_id == task_id,
                 Event.type.in_((
-                    "escalation.agent_selected", "planning.technical.completed",
+                    "escalation.agent_selected", "escalation.package_revised", "advisor.worker_selected", "planning.technical.completed",
                     "planning.technical.slice_advanced", "task.retry.started",
                     "task.rework.started", "task.technical_replan.requested",
                 )),
             ).order_by(Event.sequence.desc()).limit(1))
+
+    async def _coding_profile_id(
+        self, task_id: str, implementation: AgentProfileRecord,
+        coder_expert: AgentProfileRecord | None,
+    ) -> int:
+        routing = await self._coding_decision(task_id)
         if routing and routing.type == "escalation.agent_selected":
             if coder_expert is None:
                 raise RuntimeError("selected coder-expert profile is unavailable")
             return coder_expert.id
         return implementation.id
 
-    async def _select_expert(self, task_id: str, coder_expert: AgentProfileRecord) -> None:
+    async def _select_expert(self, task_id: str, coder_expert: AgentProfileRecord, reason: str = "Worker loop", strategy: str = "approved_plan") -> bool:
         async with self.session_factory() as session:
             task = await self._require_running(session, task_id, lock=True)
             expert = await session.get(AgentProfileRecord, coder_expert.id)
             if expert is None or not expert.active or expert.available_model_id is None:
-                return
+                return False
+            task.stage = TaskStage.IMPLEMENTING
+            previous_attempt = int(await session.scalar(select(func.coalesce(func.max(Attempt.number), 0)).where(Attempt.task_id == task_id)) or 0)
             session.add(Event(task=task, type="escalation.agent_selected", payload={
-                "profile": expert.name, "profile_id": expert.id,
+                "profile": expert.name, "profile_id": expert.id, "reason": reason,
+                "previous_attempt": previous_attempt, "strategy": strategy,
             }))
             await session.commit()
+            return True
+
+    async def _advisor_response(
+        self, task: Task, profile: AgentProfile, instruction: str, checkout: Checkout,
+        session_id: str, escalation_id: int, validate: Callable[[str], Any],
+    ) -> Any | None:
+        response_limit = profile.execution_policy.get("max_attempts", 3)
+        original_instruction = instruction
+        step_handler = self._pi_step_handler(task.id)
+        for response_attempt in range(response_limit):
+            async def publish(event):
+                if event.get("type") in {"agent.execution_completed", "agent.execution_failed"}:
+                    event["payload"]["retry"] = response_attempt > 0
+                await step_handler(event)
+            try:
+                result = await self.provider.run(
+                    profile, instruction, str(checkout.path),
+                    session_id + (f"-correction-{response_attempt}" if response_attempt else ""),
+                    on_event=publish,
+                )
+                return validate(result.output)
+            except (TaskStopRequested, ExecutionBudgetExceeded):
+                raise
+            except (ValueError, RuntimeError) as error:
+                retry_format = isinstance(error, ValueError) and response_attempt + 1 < response_limit
+                async with self.session_factory() as session:
+                    record = await session.get(Escalation, escalation_id)
+                    session.add(Event(task_id=task.id, type="advisor.response_rejected" if retry_format else "escalation.failed", payload={
+                        "error": str(error)[:2_000], "response_attempt": response_attempt + 1,
+                        "response_limit": response_limit,
+                    }))
+                    if not retry_format:
+                        record.status = "failed"
+                        record.diagnosis = str(error)[:2_000]
+                    await session.commit()
+                if not retry_format:
+                    return None
+                instruction = original_instruction + "\nYour previous response was rejected by contract validation: " + str(error)[:4_000] + "\nCorrect the metadata and regenerate the entire JSON response. CARLO will not infer edits or repair the plan for you."
 
     async def _escalate_work_package(
         self, task: Task, plan: PlanRevision, profile: AgentProfile,
@@ -1245,20 +1398,23 @@ class ImplementationPipeline:
         workspace = GitWorkspace(checkout.path, task.project.integration_branch)
         diff = await workspace._git("diff", "HEAD", "--", cwd=checkout.path)
         status = await workspace._git("status", "--short", cwd=checkout.path)
+        validations = await self._latest_failed_validations(task.id)
         async with self.session_factory() as session:
             outside = (await session.scalars(select(Event).where(
                 Event.task_id == task.id,
                 Event.type == "execution.outside_package_read",
             ))).all()
-            validations = (await session.scalars(select(ValidationRun).where(
-                ValidationRun.task_id == task.id,
-            ).order_by(ValidationRun.created_at.desc()).limit(4))).all()
+            attempts = list(await session.scalars(select(Attempt).where(Attempt.task_id == task.id).order_by(Attempt.number.desc()).limit(6)))
             evidence = {
+                "attempts": [{"number": item.number, "profile_id": item.profile_id,
+                              "outcome": item.outcome, "progress": item.progress} for item in reversed(attempts)],
                 "package": package,
                 "reason": reason,
                 "diff": diff[:16_000],
                 "git_status": status[:2_000],
-                "test_errors": [run.summary[-4_000:] for run in validations],
+                "test_errors": [{"command": run.command, "exit_code": run.exit_code,
+                                 "classification": run.classification, "output": run.summary,
+                                 "artifact_path": run.artifact_path} for run in validations],
                 "outside_reads": [event.payload.get("path") for event in outside[-40:]],
                 "history": [asdict(item) for item in history],
             }
@@ -1269,8 +1425,18 @@ class ImplementationPipeline:
         package_example = work_package_example()
         package_example["budget"]["max_tool_calls"] = package.get("budget", {}).get("max_tool_calls", 30)
         instruction = (
-            "Diagnose this failed technical slice. Return JSON with action revise, replan, or blocked; "
+            "Diagnose this failed technical slice. Return JSON with action revise, replan, escalate, or blocked; "
             "for revise include one complete package under \"package\"; include diagnosis. "
+            "Distinguish an incomplete plan from an implementation loop. Missing necessary wiring, files, "
+            "dependencies or verification steps are plan gaps: inspect the current checkout, decide whether "
+            "the work is required, then use revise or replan and return execution to the implementation profile. "
+            "A plan gap or reaching the attempt limit alone is not an expert escalation. "
+            "Use escalate only when the Worker repeats unsuccessful approaches to already-planned work "
+            "without finding a solution; explain the loop in diagnosis. Do not include a package for escalate. "
+            "Reported progress and different changes must be considered before calling this a loop. "
+            "The Advisor decides the diagnosis; CARLO routes revise/replan to Worker and escalate to coder-expert. "
+            "Skipped tests are unverified. Inspect their skip conditions and exercise the real test before "
+            "declaring the host unable to run it; do not replace required checks with automatic skips. "
             "Use replan when this slice was undersized or would need to be split. "
             "Never split this slice: a replan must regenerate the technical plan for the whole approved child. "
             "Preserve the approved objective, "
@@ -1282,32 +1448,51 @@ class ImplementationPipeline:
             "Failing tests are not a human blocker. Use blocked only for a missing product decision, "
             "credential, or external dependency. Scope expansion alone is not a human blocker. "
             "Keep the planning estimate within the package schema limit. "
-            "Every package (revise or split) must match exactly this shape, with no other fields:\n"
+            "Every edit/create file must have exactly one changes instruction. "
+            "Read-only files must not appear in changes; choose edit if changes may be needed. "
+            "Every revised package must match exactly this shape, with no other fields:\n"
             + json.dumps(package_example)
             + "\n"
             + json.dumps(evidence)
         )
-        try:
-            result = await self.provider.run(
-                profile,
-                instruction,
-                str(checkout.path),
-                f"{task.id}-work-package-escalation-{escalation_id}",
-                on_event=self._pi_step_handler(task.id),
-            )
-            output = _json_object(result.output, "action")
-            if not isinstance(output, dict) or output.get("action") not in {"revise", "replan", "blocked"}:
-                raise ValueError("planner returned no valid escalation action")
+        def validate(response: str):
+            output = _json_object(response, "action")
+            if not isinstance(output.get("action"), str) or output["action"] not in {"revise", "replan", "escalate", "blocked"}:
+                raise ValueError("Advisor action must be revise, replan, escalate, or blocked")
+            if output["action"] == "escalate" and (not isinstance(output.get("diagnosis"), str) or not output["diagnosis"].strip()):
+                raise ValueError("Expert escalation requires a diagnosis explaining the Worker loop")
+            if output["action"] == "escalate" and "package" in output:
+                raise ValueError("Use revise for a changed work package and return it to Worker; escalate keeps the approved plan")
             changes = work_package_changes(package, output.get("package")) if output["action"] == "revise" else {}
-        except (ValueError, RuntimeError) as error:
-            async with self.session_factory() as session:
-                record = await session.get(Escalation, escalation_id)
-                record.status = "failed"
-                record.diagnosis = str(error)[:500]
-                session.add(Event(task_id=task.id, type="escalation.failed", payload={"error": str(error)[:500]}))
-                await session.commit()
+            return output, changes
+
+        response = await self._advisor_response(
+            task, profile, instruction, checkout, f"{task.id}-work-package-escalation-{escalation_id}",
+            escalation_id, validate,
+        )
+        if response is None:
             return "failed"
+        output, changes = response
         action = output["action"]
+        if action == "escalate":
+            async with self.session_factory() as session:
+                current = await self._require_running(session, task.id, lock=True)
+                record = await session.get(Escalation, escalation_id)
+                expert = await session.get(AgentProfileRecord, coder_expert.id) if coder_expert else None
+                record.status = "completed"
+                record.diagnosis = str(output["diagnosis"])[:2_000]
+                record.strategy = "escalate"
+                if expert is None or not expert.active or expert.available_model_id is None:
+                    session.add(Event(task=current, type="escalation.human_required", payload={"reason": "Advisor requested expert help for a Worker loop, but coder-expert is not configured and active"}))
+                    await session.commit()
+                    return "blocked"
+                previous_attempt = int(await session.scalar(select(func.coalesce(func.max(Attempt.number), 0)).where(Attempt.task_id == task.id)) or 0)
+                session.add(Event(task=current, type="escalation.agent_selected", payload={
+                    "profile": expert.name, "profile_id": expert.id, "reason": record.diagnosis,
+                    "previous_attempt": previous_attempt,
+                }))
+                await session.commit()
+            return "retry"
         if action == "replan":
             async with self.session_factory() as session:
                 record = await session.get(Escalation, escalation_id)
@@ -1324,7 +1509,7 @@ class ImplementationPipeline:
         revised = output.get("package") if action == "revise" else None
         automatic = action == "revise"
         async with self.session_factory() as session:
-            current = await session.get(Task, task.id)
+            current = await self._require_running(session, task.id, lock=True)
             record = await session.get(Escalation, escalation_id)
             record.status = "completed"
             record.diagnosis = str(output.get("diagnosis", ""))[:2_000]
@@ -1357,12 +1542,6 @@ class ImplementationPipeline:
                     "previous_attempt": previous_attempt,
                 },
             )])
-            if automatic and coder_expert is not None:
-                expert = await session.get(AgentProfileRecord, coder_expert.id)
-                if expert and expert.active and expert.available_model_id is not None:
-                    session.add(Event(task=current, type="escalation.agent_selected", payload={
-                        "profile": expert.name, "profile_id": expert.id,
-                    }))
             if changes:
                 session.add_all(_scope_warning_events(current, {
                     "kind": "technical_revision", "revision": revision,
@@ -1378,7 +1557,7 @@ class ImplementationPipeline:
             await session.commit()
 
     async def _record_soft_tool_budget(
-        self, task_id: str, attempt: int, tool_calls: int, estimated_tool_calls: int,
+        self, task_id: str, attempt: int, tool_calls: int, estimated_tool_calls: int, soft_limit: int = 100,
     ) -> None:
         async with self.session_factory() as session:
             session.add(Event(
@@ -1387,7 +1566,7 @@ class ImplementationPipeline:
                 payload={
                     "attempt": attempt,
                     "tool_calls": tool_calls,
-                    "soft_limit": 50,
+                    "soft_limit": soft_limit,
                     "estimated_tool_calls": estimated_tool_calls,
                 },
             ))
@@ -1450,19 +1629,19 @@ class ImplementationPipeline:
                     await session.scalars(
                         select(AgentProfileRecord).where(
                             AgentProfileRecord.name.in_(
-                                ("implementation", "escalation", "coder-expert")
+                                ("implementation", "advisor", "coder-expert")
                             )
                         )
                     )
                 ).all()
             }
-            if plan is None or not {"implementation", "escalation"}.issubset(profiles):
+            if plan is None or not {"implementation", "advisor"}.issubset(profiles):
                 raise RuntimeError("plan or agent profiles are missing")
             return (
                 task,
                 plan,
                 profiles["implementation"],
-                profiles["escalation"],
+                profiles["advisor"],
                 profiles.get("coder-expert"),
             )
 
@@ -1551,6 +1730,10 @@ class ImplementationPipeline:
 
         async def on_event(event: dict) -> None:
             kind = event.get("type")
+            if kind in {"agent.execution_completed", "agent.execution_failed"}:
+                async with self.session_factory() as session:
+                    await record_agent_event(session, task_id, event)
+                return
             if kind == "agent.selected":
                 async with self.session_factory() as session:
                     await record_agent_selection(session, task_id, event["payload"])
@@ -1641,7 +1824,7 @@ class ImplementationPipeline:
             )
         failures = 0
         completed = 0
-        summaries: list[str] = []
+        summaries: list[dict] = []
         for index, command in enumerate(commands, start=1):
             workspace = GitWorkspace(worktree.path, task.project.integration_branch)
             source_tree = await workspace.tree_hash(worktree)
@@ -1684,6 +1867,9 @@ class ImplementationPipeline:
                 }))
                 await session.commit()
             cancelled = False
+            test_results = []
+            cleanup_warnings = []
+            cleanup_failed = False
             try:
                 if prior_timeout:
                     output = (
@@ -1700,10 +1886,13 @@ class ImplementationPipeline:
                     except ValueError:
                         # Bash parses the program; shlex is only a hint for requested Xcode suites.
                         arguments = []
+                    capture_directory = artifact.with_suffix(".xcode")
+                    effective_command, capture_environment = prepare_capture(command, capture_directory)
                     timed_out = False
                     with artifact.open("wb") as log:
                         process = await asyncio.create_subprocess_exec(
-                            "/bin/bash", "-o", "pipefail", "-c", command, cwd=worktree.path, stdout=log,
+                            "/bin/bash", "-o", "pipefail", "-c", effective_command, cwd=worktree.path, stdout=log,
+                            env={**os.environ, **capture_environment},
                             stderr=asyncio.subprocess.STDOUT, start_new_session=True,
                         )
                         try:
@@ -1714,19 +1903,32 @@ class ImplementationPipeline:
                             if timed_out or process.returncode is None:
                                 cleanup = asyncio.create_task(_terminate_validation(process))
                                 try:
-                                    await asyncio.shield(cleanup)
+                                    cleanup_warnings = await asyncio.shield(cleanup)
                                 except asyncio.CancelledError:
-                                    await cleanup
+                                    cleanup_warnings = await cleanup
                                     raise
+                                finally:
+                                    cleanup_failed = process.returncode is None
                     output = artifact.read_text(errors="replace")
                     exit_code = 124 if timed_out else process.returncode or 0
                     if timed_out:
                         output += f"\nCARLO: validation command timed out after {VALIDATION_TIMEOUT_SECONDS:g}s\n"
-                    missing_tests = _missing_requested_xcode_tests(arguments, output)
+                    if not timed_out:
+                        test_results = await read_results(capture_directory)
+                        test_summary, tests_rejected = result_summary(test_results)
+                        if test_summary:
+                            output += "\n" + test_summary + "\n"
+                        if exit_code == 0 and tests_rejected:
+                            exit_code = 1
+                    missing_tests = _missing_requested_xcode_tests(arguments, output) if not test_results else []
                     if exit_code == 0 and missing_tests:
                         output += "\nCARLO: requested tests did not run: " + ", ".join(missing_tests)
                         exit_code = 1
                     classification = "TIMED_OUT" if timed_out else "VERIFIED" if exit_code == 0 else "PARTIALLY_VERIFIED"
+                    if test_results and all(report.get("skipped", 0) and not report.get("passed", 0)
+                                            and not report.get("failed", 0) and "error" not in report
+                                            for report in test_results):
+                        classification = "TESTS_SKIPPED"
                     if exit_code in (126, 127):
                         classification = "UNVERIFIABLE"
             except asyncio.CancelledError:
@@ -1738,10 +1940,15 @@ class ImplementationPipeline:
                 output = str(error)
                 exit_code = 127
                 classification = "UNVERIFIABLE"
+            if cleanup_warnings:
+                output += "\nCARLO: validation cleanup incomplete: " + "; ".join(cleanup_warnings) + "\n"
+            if cleanup_failed:
+                output += f"\nCARLO: validation process {process.pid} is still running; execution must stop.\n"
             artifact.write_text(output)
             result_tree = await workspace.tree_hash(worktree)
             summary = output[-4000:]
-            summaries.append(summary)
+            summaries.append({"command": command, "exit_code": exit_code, "classification": classification,
+                              "summary": summary, "artifact_path": str(artifact)})
             failure_count = 0 if exit_code == 0 else max(1, _failure_count(output))
             failures += failure_count
             completed += int(exit_code == 0)
@@ -1749,9 +1956,16 @@ class ImplementationPipeline:
                 run = await session.get(ValidationRun, validation_id)
                 run.exit_code, run.classification = exit_code, classification
                 run.summary, run.failure_count = summary, failure_count
+                if cleanup_warnings or cleanup_failed:
+                    session.add(Event(task_id=task.id, type="validation.cleanup_warning", payload={
+                        "attempt": attempt_number, "index": index, "pid": process.pid,
+                        "process_exited": not cleanup_failed,
+                        "reason": "; ".join(cleanup_warnings) or "Validation process did not exit after cleanup",
+                    }))
                 session.add(Event(task_id=task.id, type="validation.completed", payload={
                     "command": command, "attempt": attempt_number, "index": index,
                     "exit_code": exit_code, "classification": classification,
+                    "validation_id": validation_id, "test_results": test_results,
                     "artifact_path": str(artifact), "source_tree": source_tree,
                     "command_key": command_key,
                     "result_tree": result_tree,
@@ -1759,12 +1973,18 @@ class ImplementationPipeline:
                 await session.commit()
             if cancelled:
                 raise asyncio.CancelledError
-        combined = "\n".join(summaries)
+            if cleanup_failed:
+                raise ValidationCleanupError(f"Validation process {process.pid} could not be stopped. "
+                                             "The timeout was recorded; stop the remaining process before resuming. "
+                                             + "; ".join(cleanup_warnings))
+            if cleanup_warnings:
+                break
+        combined = _validation_feedback(summaries)
         return ValidationBatch(
             failures == 0,
             ValidationSnapshot(failures, completed),
             fingerprint(0 if failures == 0 else 1, combined),
-            combined[-4000:],
+            combined,
         )
 
     async def _finish_attempt(
@@ -1907,7 +2127,8 @@ class ImplementationPipeline:
         reason: str,
         history: list[AttemptSignal],
         batch: ValidationBatch,
-    ) -> str:
+        *, coder_expert: AgentProfileRecord | None = None,
+    ) -> str | None:
         evidence: dict[str, Any] = {
             "reason": reason,
             "goal": task.goal,
@@ -1924,18 +2145,29 @@ class ImplementationPipeline:
             await session.commit()
             escalation_id = escalation.id
         instruction = (
-            "Diagnose the stalled implementation and return JSON with diagnosis and strategy.\n"
+            "Diagnose the implementation and return JSON with diagnosis, strategy and action. "
+            "Use action retry for a needed plan/strategy correction and send it to Worker. "
+            "Use action escalate only for a Worker loop without a solution; explain why the plan is sufficient "
+            "and repeated Worker attempts are not making progress. Use blocked for missing external input.\n"
             + json.dumps(evidence)
         )
-        result = await self.provider.run(
-            profile,
-            instruction,
-            str(worktree.path),
-            f"{task.id}-escalation-{escalation_id}",
-            on_event=self._pi_step_handler(task.id),
+        def validate(response: str):
+            output = _json_object(response, "diagnosis", "strategy")
+            action = output.get("action", "retry")
+            if not isinstance(action, str) or action not in {"retry", "revise", "replan", "escalate", "blocked"}:
+                raise ValueError("Advisor returned an invalid action")
+            if action == "escalate" and (not isinstance(output.get("diagnosis"), str) or not output["diagnosis"].strip()):
+                raise ValueError("Expert escalation requires a diagnosis explaining the Worker loop")
+            return output
+
+        output = await self._advisor_response(
+            task, profile, instruction, worktree, f"{task.id}-escalation-{escalation_id}",
+            escalation_id, validate,
         )
-        output = _json_object(result.output, "diagnosis", "strategy")
+        if output is None:
+            return None
         strategy = str(output["strategy"])
+        action = output.get("action", "retry")
         async with self.session_factory() as session:
             record = await session.get(Escalation, escalation_id)
             current = await session.get(Task, task.id)
@@ -1947,7 +2179,19 @@ class ImplementationPipeline:
             session.add(
                 Event(task=current, type="escalation.completed", payload={"reason": reason})
             )
+            if action in {"retry", "revise", "replan"}:
+                current.stage = TaskStage.IMPLEMENTING
+                previous_attempt = int(await session.scalar(select(func.coalesce(func.max(Attempt.number), 0)).where(Attempt.task_id == task.id)) or 0)
+                session.add(Event(task=current, type="advisor.worker_selected", payload={
+                    "profile": "implementation", "reason": record.diagnosis,
+                    "previous_attempt": previous_attempt, "strategy": strategy,
+                }))
             await session.commit()
+        if action == "blocked":
+            return None
+        if action == "escalate":
+            if coder_expert is None or not await self._select_expert(task.id, coder_expert, str(output["diagnosis"]), strategy):
+                return None
         return strategy
 
     @staticmethod
@@ -1993,6 +2237,8 @@ class ImplementationPipeline:
             "repository's relevant tests. After a validation timeout, diagnose the hang and "
             "make a concrete intervention before rerunning that command; do not repeat it "
             "unchanged or weaken the parent's acceptance criteria. "
+            "Skipped tests are unverified: inspect their skip conditions and try the real test instead of "
+            "assuming the host cannot run it or removing required verification. "
             "Do not restart or request the broader plan."
             f"{feedback}"
         )

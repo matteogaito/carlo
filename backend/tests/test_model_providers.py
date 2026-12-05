@@ -165,7 +165,12 @@ def test_openai_catalog_parser_reads_all_models_and_common_context_fields() -> N
 
 
 @pytest.mark.asyncio
-async def test_explicit_effort_enables_openai_responses_reasoning_but_omlx_stays_off(model_factory) -> None:
+@pytest.mark.parametrize("slug,base_url", [
+    ("omlx", "http://127.0.0.1:11435/v1"),
+    ("omlx", "https://remote.example/v1"),
+    ("other", "http://127.0.0.1:11435/v1"),
+])
+async def test_profile_effort_and_policies_are_independent_of_provider_identity(model_factory, slug, base_url) -> None:
     from carlo.model_providers import resolve_agent_profile
 
     async with model_factory() as session:
@@ -174,8 +179,8 @@ async def test_explicit_effort_enables_openai_responses_reasoning_but_omlx_stays
             base_url="https://api.openai.com/v1",
         )
         local = models.ModelProvider(
-            name="OMLX", slug="omlx", kind="openai-compatible",
-            base_url="http://127.0.0.1:11435/v1",
+            name="Compatible provider", slug=slug, kind="openai-compatible",
+            base_url=base_url,
         )
         remote_model = models.AvailableModel(
             model_provider=openai, external_id="gpt-6-sol", status="AVAILABLE",
@@ -195,7 +200,9 @@ async def test_explicit_effort_enables_openai_responses_reasoning_but_omlx_stays
         )
         local_profile = models.AgentProfile(
             name="implementation", provider="pi", effort="high", available_model_id=local_model.id,
-            permissions={}, default_skills=[], default_packages=[], context_policy={},
+            permissions={"tools": ["read", "edit"]}, default_skills=["carlo-ui-design"], default_packages=[],
+            context_policy={"enable_thinking": True},
+            execution_policy={"max_tool_calls": 12},
         )
         session.add_all([remote_profile, local_profile])
         await session.flush()
@@ -206,9 +213,57 @@ async def test_explicit_effort_enables_openai_responses_reasoning_but_omlx_stays
     assert remote.effort == "high"
     assert remote.resolved_model.reasoning is True
     assert remote.resolved_model.api == "openai-responses"
-    assert omlx.effort == "off"
-    assert omlx.resolved_model.reasoning is False
-    assert omlx.resolved_model.sampling_params == {"chat_template_kwargs": {"enable_thinking": False}}
+    assert omlx.effort == "high"
+    assert omlx.resolved_model.reasoning is True
+    assert omlx.resolved_model.api == "openai-completions"
+    assert omlx.resolved_model.sampling_params == {"chat_template_kwargs": {"enable_thinking": True}}
+    assert omlx.tools == ("read", "edit")
+    assert "carlo-ui-design" in omlx.skills
+    assert omlx.permissions == {"tools": ["read", "edit"]}
+    assert omlx.context_policy == {"enable_thinking": True}
+    assert omlx.execution_policy == {"max_tool_calls": 12}
+
+
+@pytest.mark.asyncio
+async def test_profiles_sharing_a_model_keep_distinct_execution_settings(model_factory) -> None:
+    from carlo.model_providers import resolve_agent_profile
+
+    async with model_factory() as session:
+        provider = models.ModelProvider(
+            name="Shared", slug="omlx", kind="openai-compatible",
+            base_url="http://127.0.0.1:11435/v1",
+        )
+        model = models.AvailableModel(
+            model_provider=provider, external_id="shared", status="AVAILABLE",
+            discovered_context_window=65_536, discovered_max_tokens=8_192,
+            reasoning=True,
+        )
+        session.add_all([provider, model])
+        await session.flush()
+        reader = models.AgentProfile(
+            name="reader", provider="pi", effort="off", available_model_id=model.id,
+            permissions={"tools": []}, default_skills=[], default_packages=[],
+            context_policy={"enable_thinking": False}, execution_policy={},
+        )
+        writer = models.AgentProfile(
+            name="writer", provider="pi", effort="high", available_model_id=model.id,
+            permissions={"tools": ["read", "edit"]}, default_skills=["carlo-ui-design"], default_packages=[],
+            context_policy={"enable_thinking": True}, execution_policy={"max_tool_calls": 5},
+        )
+        session.add_all([reader, writer])
+        await session.flush()
+        resolved_reader = await resolve_agent_profile(session, reader, None)
+        resolved_writer = await resolve_agent_profile(session, writer, None)
+
+    assert resolved_reader.resolved_model.available_model_id == resolved_writer.resolved_model.available_model_id
+    assert resolved_reader.tools == ()
+    assert resolved_reader.effort == "off"
+    assert resolved_writer.effort == "high"
+    assert resolved_writer.tools == ("read", "edit")
+    assert "carlo-ui-design" not in resolved_reader.skills
+    assert "carlo-ui-design" in resolved_writer.skills
+    assert resolved_reader.execution_policy == {}
+    assert resolved_writer.execution_policy == {"max_tool_calls": 5}
 
 
 @pytest.fixture
@@ -227,7 +282,7 @@ async def model_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
             text(
                 "INSERT INTO pi_runtime_settings "
                 "(id, compaction_enabled, reserve_percent, keep_recent_percent, default_packages, default_skills) "
-                "VALUES (1, true, 10, 20, '[\"superpowers\", \"ponytail\"]', '[]')"
+                "VALUES (1, true, 10, 20, '[\"ponytail\"]', '[]')"
             )
         )
     factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -492,7 +547,7 @@ async def test_agent_profile_resolution_uses_concrete_model_and_task_override(
         if runtime is None:
             runtime = models.PiRuntimeSettings(id=1)
             session.add(runtime)
-        runtime.default_packages = ["superpowers", "ponytail"]
+        runtime.default_packages = ["ponytail"]
         runtime.default_skills = ["frontend-design"]
         session.add_all([provider, default, override, profile, plan_profile])
         await session.flush()
@@ -535,7 +590,7 @@ async def test_agent_profile_resolution_uses_concrete_model_and_task_override(
             "carlo-ui-design",
         )
         assert resolved.skills[0] == "carlo-runtime"
-        assert resolved.packages == ("superpowers", "ponytail")
+        assert resolved.packages == ("ponytail",)
         assert plan_resolved.packages == ("ponytail",)
         assert discovery_resolved.packages == ("ponytail",)
     assert historical.packages == ("ponytail",)

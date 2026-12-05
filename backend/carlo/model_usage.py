@@ -1,4 +1,4 @@
-"""Per-response API cost estimates, with the applied Pi catalog rates retained."""
+"""Per-response API costs, distinguishing provider charges from catalog estimates."""
 
 import json
 import os
@@ -36,8 +36,6 @@ def _catalogs(executable: str | None, provider: str):
 
 def model_pricing(base_url: str, model_id: str, provider_slug: str) -> tuple[dict | None, str | None]:
     host = urlparse(base_url).hostname
-    if provider_slug == "omlx" and host in {"localhost", "127.0.0.1", "::1"}:
-        return {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}, "local"
     provider = {"api.openai.com": "openai", "openrouter.ai": "openrouter"}.get(host)
     executable = shutil.which(os.getenv("CARLO_PI_EXECUTABLE", "pi"))
     if provider is None:
@@ -120,7 +118,12 @@ def model_usage_event(profile, session_id: str, event: dict) -> dict | None:
         if type(value) is not int or value < 0:
             value, valid_tokens = 0, False
         tokens[target] = value
-    amount = estimate_model_cost(pricing, tokens) if valid_tokens else None
+    cost = usage.get("cost")
+    reported = _amount(cost.get("total")) if isinstance(cost, dict) and cost.get("totalFromProvider") is True else None
+    amount = str(reported) if reported is not None else estimate_model_cost(pricing, tokens) if valid_tokens else None
+    cost_source = "provider" if reported is not None else "catalog" if amount is not None else None
+    if model and model.billing_mode == "subscription":
+        pricing, amount, cost_source = None, None, "subscription"
     return {"type": "model.usage", "payload": {
         "usage_key": f"{session_id}:{call_id}", "session_id": session_id,
         "response_id": response_id, "profile": profile.name,
@@ -129,6 +132,7 @@ def model_usage_event(profile, session_id: str, event: dict) -> dict | None:
         "model": model.external_id if model else message.get("model"),
         **tokens,
         "cost_usd": amount,
+        "cost_source": cost_source,
         "pricing": pricing, "pricing_source": model.pricing_source if model else None,
         "stop_reason": message.get("stopReason"),
         "recorded_at": datetime.now(UTC).isoformat(),
@@ -141,14 +145,14 @@ def recover_model_usage(records: list[dict], rate_tables: dict[tuple[str, str], 
     for record in records:
         copy = dict(record)
         recovered.append(copy)
-        if record.get("cost_usd") is not None or record.get("pricing") is not None:
+        if record.get("cost_source") == "subscription" or record.get("cost_usd") is not None or record.get("pricing") is not None:
             continue
         pricing, source = rate_tables.get((record.get("model_provider"), record.get("model")), (None, None))
         if record.get("cache_write_tokens", 0) and "cache_write_1h_tokens" not in record and source not in {"pi:openai", "local"}:
             continue
         amount = estimate_model_cost(pricing, record)
         if amount is not None:
-            copy.update(cost_usd=amount, pricing=pricing, pricing_source=source, cost_recovered=True)
+            copy.update(cost_usd=amount, cost_source="catalog", pricing=pricing, pricing_source=source, cost_recovered=True)
     return recovered
 
 
@@ -197,7 +201,8 @@ def summarize_model_usage(records: list[dict]) -> dict:
     total = Decimal(0)
     seen = set()
     groups = {}
-    calls = priced = recovered = 0
+    cost_sources = set()
+    calls = priced = recovered = subscription = 0
     tokens = {key: 0 for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "cache_write_1h_tokens")}
     started_at = None
     for record in records:
@@ -211,10 +216,21 @@ def summarize_model_usage(records: list[dict]) -> dict:
         stamp = record["recorded_at"]
         started_at = min(started_at, stamp) if started_at else stamp
         identity = (record.get("model_provider"), record.get("model"), record["profile"])
-        group = groups.setdefault(identity, {"model_provider": identity[0], "model": identity[1], "profile": identity[2], "calls": 0, "priced_calls": 0, "recovered_calls": 0, "amount": Decimal(0)})
+        group = groups.setdefault(identity, {"model_provider": identity[0], "model": identity[1], "profile": identity[2], "calls": 0, "priced_calls": 0, "subscription_calls": 0, "recovered_calls": 0, "amount": Decimal(0), "cost_sources": set(), **dict.fromkeys(tokens, 0)})
         group["calls"] += 1
+        for name in tokens:
+            group[name] += record.get(name, 0)
         amount = _amount(record.get("cost_usd"))
+        if record.get("cost_source") == "subscription":
+            subscription += 1
+            group["subscription_calls"] += 1
+            cost_sources.add("subscription")
+            group["cost_sources"].add("subscription")
+            continue
         if amount is not None:
+            source = record.get("cost_source") or "legacy"
+            cost_sources.add(source)
+            group["cost_sources"].add(source)
             total += amount
             priced += 1
             group["amount"] += amount
@@ -225,7 +241,8 @@ def summarize_model_usage(records: list[dict]) -> dict:
     breakdown = []
     for group in groups.values():
         amount = group.pop("amount")
-        breakdown.append({**group, "cost_usd": str(amount) if group["priced_calls"] else None})
-    return {"calls": calls, "priced_calls": priced, "unpriced_calls": calls - priced, "recovered_calls": recovered,
-            "cost_usd": str(total) if priced else None, "currency": "USD",
+        sources = group.pop("cost_sources")
+        breakdown.append({**group, "cost_sources": sorted(sources), "cost_usd": str(amount) if group["priced_calls"] else None})
+    return {"calls": calls, "priced_calls": priced, "subscription_calls": subscription, "unpriced_calls": calls - priced - subscription, "recovered_calls": recovered,
+            "cost_usd": str(total) if priced else None, "cost_sources": sorted(cost_sources), "currency": "USD",
             "started_at": started_at, **tokens, "by_model": breakdown}

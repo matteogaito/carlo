@@ -4,6 +4,15 @@ from uuid import uuid4
 import subprocess
 
 
+def delivery_contract(*commands: str) -> dict:
+    return {
+        "summary": "Deliver the validated project checkout using the documented procedure.",
+        "evidence": ["README.md#delivery"],
+        "outputs": ["Project checkout"],
+        "commands": list(commands),
+    }
+
+
 def init_validation_repository(path):
     subprocess.run(["git", "init", "-b", "main", str(path)], check=True, capture_output=True)
     with (path / ".git/info/exclude").open("a") as excluded:

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from uuid import uuid4
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,11 +18,11 @@ from .model_providers import (
     model_runtime_evidence,
     resolve_agent_profile,
 )
-from .provider import AgentProfile, CodingAgentProvider, ConversationEvent, ConversationSession
+from .provider import AgentProfile, CodingAgentProvider, ConversationEvent, ConversationSession, ProviderError
 from .api import _queue_fix_proposal_fix_request, validate_fix_proposal, validate_task_proposal
 from .planning import Planner, PlanningQuestion, PlanningRequest, proposal_source
 from .model_usage import record_discovery_usage
-from .agent_activity import record_agent_selection
+from .agent_activity import record_discovery_agent_event, execution_configuration, configuration_id
 
 EVENT_IDLE_TIMEOUT_SECONDS = 180
 MAX_TRANSIENT_RETRIES = 2
@@ -82,9 +83,22 @@ class DiscoveryRuntime:
         if claimed is None:
             return None
         turn_id, discovery_id = claimed
+        execution = asyncio.create_task(self._run(turn_id, discovery_id))
         try:
-            await self._run(turn_id, discovery_id)
+            while not execution.done():
+                done, _ = await asyncio.wait([execution], timeout=0.5)
+                if done:
+                    break
+                if await self._should_stop(turn_id, discovery_id) and not execution.done():
+                    execution.cancel()
+                    await asyncio.gather(execution, return_exceptions=True)
+                    await self._interrupt(turn_id, discovery_id)
+                    return discovery_id
+            await execution
         finally:
+            if not execution.done():
+                execution.cancel()
+                await asyncio.gather(execution, return_exceptions=True)
             self._active.discard(discovery_id)
         return discovery_id
 
@@ -160,12 +174,25 @@ class DiscoveryRuntime:
                         None,
                         ("read", "bash", "grep", "find", "ls", terminal_tool),
                         (workflow_skill,),
-                        packages=("superpowers", "ponytail"),
+                        packages=("ponytail",),
                     )
                 )
             except Exception as error:
                 await self._fail(turn_id, discovery_id, str(error))
                 return
+            selected_configuration = configuration_id(execution_configuration(provider_profile))
+            if discovery.state.get("profile_configuration_id") != selected_configuration:
+                previous_session = discovery.provider_session_id
+                discovery.provider_session_id = f"discovery-{discovery.id}-{uuid4().hex[:16]}"
+                discovery.state = {**discovery.state, "profile_configuration_id": selected_configuration}
+                session.add(Event(discovery_id=discovery_id, task_id=discovery.task_id,
+                    type="discovery.profile_assigned", payload={
+                        "profile": provider_profile.name, "profile_id": provider_profile.profile_id,
+                        "configuration_id": selected_configuration, "previous_session_id": previous_session,
+                        "session_id": discovery.provider_session_id,
+                        "reason": "CARLO assigned a new job using the current catalog profile",
+                    }))
+                await session.commit()
             runtime_evidence = model_runtime_evidence(provider_profile)
             if runtime_evidence:
                 discovery.state = {
@@ -210,20 +237,14 @@ class DiscoveryRuntime:
             prompt = f"{memory}\n\n# User message\n{message}"
             events = live.session.prompt(prompt)
             async for event in _events_with_idle_timeout(events):
-                if event.type == "agent.selected":
+                if event.type in {"agent.selected", "agent.execution_completed", "agent.execution_failed"}:
                     async with self.session_factory() as session:
-                        discovery = await session.get(Discovery, discovery_id)
-                        if discovery and discovery.task_id:
-                            await record_agent_selection(session, discovery.task_id, event.payload, discovery_id)
+                        await record_discovery_agent_event(session, discovery_id, {"type": event.type, "payload": event.payload})
                     continue
                 if event.type == "model.usage":
                     async with self.session_factory() as session:
                         await record_discovery_usage(session, discovery_id, event.payload)
                     continue
-                if await self._should_stop(turn_id, discovery_id):
-                    await live.session.abort()
-                    await self._interrupt(turn_id, discovery_id)
-                    return
                 delta = _event_delta(event)
                 if delta:
                     output.append(delta)
@@ -259,13 +280,30 @@ class DiscoveryRuntime:
                     tool["result"] = event.payload.get("result")
                     tools.append(tool)
             if await self._should_stop(turn_id, discovery_id):
+                await asyncio.wait_for(live.session.abort(), 5)
+                await self._discard_session(discovery_id, live)
                 await self._interrupt(turn_id, discovery_id)
                 return
             if stream:
                 await self._emit_delta(turn_id, discovery_id, stream)
             provider_state = await live.session.get_state()
             await self._complete(turn_id, discovery_id, "".join(output), state, provider_state.session_file, tools, state_failures, is_rework)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(live.session.abort(), 5)
+            except Exception:
+                pass
+            failure = getattr(live.session, "last_job_event", None)
+            if failure and failure.get("type") == "agent.execution_failed":
+                async with self.session_factory() as session:
+                    await record_discovery_agent_event(session, discovery_id, failure)
+            await self._discard_session(discovery_id, live)
+            raise
         except TimeoutError:
+            failure = getattr(live.session, "last_job_event", None)
+            if failure:
+                async with self.session_factory() as session:
+                    await record_discovery_agent_event(session, discovery_id, failure)
             try:
                 await asyncio.wait_for(live.session.abort(), 5)
             except Exception:
@@ -277,6 +315,8 @@ class DiscoveryRuntime:
                 f"Pi produced no activity for {EVENT_IDLE_TIMEOUT_SECONDS:g} seconds",
             )
         except Exception as error:
+            if isinstance(error, ProviderError):
+                await self._discard_session(discovery_id, live)
             message_text = str(error)
             retries = self._retry_counts.get(turn_id, 0)
             if _is_transient_provider_error(message_text) and retries < MAX_TRANSIENT_RETRIES:
@@ -413,9 +453,7 @@ class DiscoveryRuntime:
                 discovery.state = normalized
             discovery.session_path = session_path
             discovery.last_active_at = datetime.now(UTC)
-            turn.status = "COMPLETED"
-            turn.finished_at = datetime.now(UTC)
-            session.add(Event(discovery=discovery, type="discovery.turn.completed", payload={"turn_id": turn.id}))
+            session.add(Event(discovery=discovery, type="discovery.response.completed", payload={"turn_id": turn.id}))
             await session.commit()
             if not is_rework:
                 _write_memory(Path(discovery.memory_path), _memory_markdown(discovery))
@@ -423,6 +461,16 @@ class DiscoveryRuntime:
                 await _queue_fix_proposal_fix_request(session, discovery, fix_proposal_error)
         if not is_rework and state is not None:
             await self._plan_candidates(discovery_id)
+        if await self._should_stop(turn_id, discovery_id):
+            await self._interrupt(turn_id, discovery_id)
+        else:
+            async with self.session_factory() as session:
+                turn = await session.get(DiscoveryTurn, turn_id)
+                if turn is not None:
+                    turn.status = "COMPLETED"
+                    turn.finished_at = datetime.now(UTC)
+                    session.add(Event(discovery_id=discovery_id, type="discovery.turn.completed", payload={"turn_id": turn.id}))
+                    await session.commit()
         self._retry_counts.pop(turn_id, None)
 
     async def _plan_candidates(self, discovery_id: int) -> None:
@@ -438,6 +486,8 @@ class DiscoveryRuntime:
                 if candidate.get("draft_source") == source and candidate.get("plan_draft"):
                     continue
                 profile_record = await session.get(ProfileRecord, discovery.profile_id) if discovery.profile_id else None
+                if profile_record is not None:
+                    await session.refresh(profile_record)
                 try:
                     profile = await resolve_agent_profile(
                         session, profile_record, self.credential_cipher,
@@ -455,6 +505,9 @@ class DiscoveryRuntime:
                     implementation_target = await implementation_planning_target(session)
 
                     async def publish_usage(event):
+                        if event.get("type") in {"agent.selected", "agent.execution_completed", "agent.execution_failed"}:
+                            async with self.session_factory() as activity_session:
+                                await record_discovery_agent_event(activity_session, discovery_id, event, str(candidate["id"]))
                         if event.get("type") == "model.usage":
                             async with self.session_factory() as usage_session:
                                 await record_discovery_usage(usage_session, discovery_id, event["payload"], str(candidate["id"]))
@@ -480,6 +533,11 @@ class DiscoveryRuntime:
                 item["planning_error"] = error
                 item["validation_error"] = error if error else None
                 discovery.state = {**discovery.state, "task_proposals": current}
+                if isinstance(result, PlanningQuestion):
+                    questions = list(discovery.state.get("unresolved_questions", []))
+                    if result.text not in questions:
+                        questions.append(result.text)
+                    discovery.state = {**discovery.state, "unresolved_questions": questions}
                 if error:
                     sequence = max((message.sequence for message in discovery.messages), default=0) + 1
                     session.add(DiscoveryMessage(

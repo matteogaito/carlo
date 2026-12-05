@@ -16,6 +16,16 @@ set -a
 . "$CONFIG_FILE"
 set +a
 
+# launchd/systemd do not inherit the interactive shell's npm-global bin directory.
+if [[ "${CARLO_PI_EXECUTABLE:-pi}" == pi ]]; then
+    npm_prefix="$("${CARLO_NPM_EXECUTABLE:-npm}" prefix -g 2>/dev/null || true)"
+    if [[ "$npm_prefix" == /* && -x "$npm_prefix/bin/pi" ]]; then
+        export CARLO_PI_EXECUTABLE="$npm_prefix/bin/pi"
+    else
+        export CARLO_PI_EXECUTABLE="$(command -v pi || printf %s pi)"
+    fi
+fi
+
 export CARLO_ARTIFACT_ROOT="${CARLO_ARTIFACT_ROOT:-$STATE_ROOT/artifacts}"
 export CARLO_FRONTEND_DIST="$INSTALL_ROOT/frontend/dist"
 

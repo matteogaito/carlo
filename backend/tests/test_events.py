@@ -50,4 +50,13 @@ async def test_websocket_and_http_replay_persisted_events() -> None:
         assert replay.status_code == 200
         assert [event["sequence"] for event in replay.json()] == [4, 5]
         assert replay.json()[-1]["type"] == "system.started"
+        with client.websocket_connect("/api/ws") as websocket:
+            assert websocket.receive_json() == {"type": "connection.ready", "sequence": 5}
+            async with factory() as session:
+                session.add(Event(type="event.live", payload={"number": 99}))
+                await session.commit()
+            live = websocket.receive_json()
+            assert live["sequence"] == 6 and live["type"] == "event.live"
+        with client.websocket_connect("/api/ws?after=5") as websocket:
+            assert websocket.receive_json()["sequence"] == 6
     await engine.dispose()

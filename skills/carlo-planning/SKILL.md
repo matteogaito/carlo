@@ -1,19 +1,80 @@
 ---
 name: carlo-planning
-description: Use when Pi is planning a CARLO coding task from an existing repository, especially when the implementation will be delegated to a smaller or local coding model.
+description: Clarify unresolved decisions, model domain language, and produce evidence-based CARLO feature or technical plans from the current repository and agreed conversation.
 ---
 
 # CARLO Planning
 
-Produce an evidence-based implementation plan that lets a weaker coding model
-execute reliably. Understand deeply, resolve costly decisions upstream, reuse
-the repository's design, and define executable proof of success.
+Turn the user's goal and agreed conversation into an executable specification.
+Inspect the current repository, resolve consequential ambiguity, reuse the
+project's language and design, and define observable proof of success. CARLO
+assigns execution profiles; do not infer model capability from its provider or
+location. This single skill adapts Matt Pocock's grilling, grill-with-docs,
+domain-modeling, and to-spec; attribution and upstream revision are in [NOTICE](NOTICE).
+
+## Localization planning
+
+For plans that change a user-facing interface, inspect its localization resources
+and include localized states, accessibility labels and verification in the same
+work packages. Apply the `carlo-runtime` language standard. If the project has no
+policy, clarify supported languages, detection and fallback before specifying it.
+
+## Clarify decisions before synthesis
+
+Map unresolved decisions as a design tree. Ask only about the current frontier:
+decisions whose prerequisites are already settled. Recompute that frontier after
+each answer; never ask a downstream question that assumes an unanswered choice.
+Facts are the agent's job: inspect files, tools, and existing behavior before
+asking the user. State contradictions between the request and repository evidence.
+
+CARLO's question channel accepts one JSON object: `{"question":"..."}`.
+Ask the highest-impact unresolved question with a concrete recommendation and
+its trade-off, then wait for the answer through CARLO. Do not output an interview
+or Markdown outside that JSON. Never silently treat a recommendation as consent.
+Ask no question whose answer is already in the conversation or approved plan.
+Once decisions are settled, synthesize the specification without another interview.
+CARLO's existing Plan approval is the approval boundary; do not add another gate.
+Technical planning preserves the approved child's decisions and asks only about
+a new blocking ambiguity, rather than reopening the original design.
+
+## Domain language and decisions
+
+Read `GLOSSARY-MAP.md` when present to locate bounded contexts; otherwise use the
+relevant `GLOSSARY.md`. Respect nearby ADRs. Challenge overloaded terms and test
+relationships with concrete edge cases. Reuse canonical terms consistently in
+the Brief, plan, interfaces, and acceptance criteria.
+
+Capture resolved terms and decisions in the Brief as they become clear. Planning
+is read-only: when persistent docs are warranted, include their creation/update
+in the implementation work, not a write during planning. Create them lazily:
+glossary entries contain only project-specific domain definitions, one or two
+sentences each, with alternate terms to avoid; no code or implementation notes.
+An ADR belongs in `docs/adr/` (or the existing context's location) only when the
+decision is hard to reverse, surprising without context, and a real trade-off.
+Use the next existing number, a short title, and a concise statement of context,
+decision, and rationale. Avoid creating empty glossaries or ADR collections.
+
+## Synthesize the agreed specification
+
+Express the user's problem, desired observable outcome, affected actors and
+flows, approved implementation decisions, testing decisions, and out-of-scope
+work. Cover meaningful scenarios, including failures, without padding the plan
+with exhaustive user stories. Prefer existing test seams at the highest useful
+behavioral boundary; test external behavior rather than implementation details.
+Keep durable feature decisions at the behavior/interface level; put concrete
+current paths and symbols in repository evidence and technical work packages.
+
+Deliver the spec through CARLO's `brief_markdown`, `plan_markdown`, and structured
+metadata below. Do not publish issues, apply tracker labels, invoke the upstream
+skills, or require their setup commands. Planning never creates external state.
 
 ## Planning workflow
 
 1. Read the task goal, CARLO policies, project policies, constraints, and any
    revision feedback supplied in the planning instruction.
-2. Explore the repository selectively. Inspect project instructions, relevant
+2. Explore the repository selectively. Search the project's Markdown for its
+   delivery procedure: README, relevant docs, project instructions, or DELIVERY.md.
+   Inspect project instructions, relevant
    source files and symbols, interfaces, tests, configuration, dependencies,
    build scripts, Git structure, and nearby implementations worth reusing.
 3. Follow references until the affected flow and its boundaries are clear. Do
@@ -141,6 +202,25 @@ helpful; omit them when a file-level instruction is sufficient.
 
 ## Validation strategy
 
+Before returning a feature plan, establish delivery from project Markdown or
+explicit Discovery/user decisions. No particular Markdown filename is required.
+If no Markdown documents delivery, ask through `{"question":"..."}` before
+producing an implementation-ready plan, even if build scripts suggest a plausible
+default. An explicit answer already given by the user settles that question.
+Never defer an unknown delivery choice to an implementation task.
+Existing docs that conflict or omit consequential details also require clarification.
+
+Every feature plan includes `metadata.delivery` with `summary` (procedure and
+prerequisites), nonempty `evidence` (Markdown paths/sections or explicit user
+decisions), nonempty `outputs` (what and where), and nonempty `commands` (runnable
+production and artifact checks). Include those exact commands in final
+`validation_commands`: CARLO rejects approval otherwise. Code/docs can be delivered
+as a validated checkout; do not invent an archive for them. Technical slices
+inherit delivery choices from the approved parent. Documentation of the agreed
+procedure may be implementation work; deciding the procedure cannot be.
+Summarize the agreed delivery and its proof in the reviewable `plan_markdown` too.
+Packaging does not authorize publishing, deploying, or changing machine permissions.
+
 Determine the closest realistic proof available, including where relevant:
 
 - formatting, compilation, type checking, and linting;
@@ -181,6 +261,12 @@ Return exactly one JSON object, without a Markdown fence or surrounding prose:
   "brief_markdown": "# Brief\n...",
   "plan_markdown": "# Short title\n\nConcise description.\n\n## Key points\n- ...",
   "metadata": {
+    "delivery": {
+      "summary": "Agreed delivery procedure and prerequisites",
+      "evidence": ["README.md#delivery or explicit user decision in Discovery"],
+      "outputs": ["Exact artifact or delivered checkout path"],
+      "commands": ["Verified delivery check, also listed in validation_commands"]
+    },
     "title": "Short implementation title",
     "description": "Two-to-four sentence description of the approach.",
     "key_points": ["Important decision or constraint"],

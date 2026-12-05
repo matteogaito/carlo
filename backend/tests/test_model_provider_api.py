@@ -14,6 +14,7 @@ from carlo.models import (
     AgentProfile,
     AgentProfilePackage,
     AvailableModel,
+    Attempt,
     Base,
     Event,
     ModelProvider,
@@ -58,6 +59,52 @@ async def test_task_costs_sum_parent_children_and_unknown_calls_without_history_
     assert (total["calls"], total["priced_calls"], total["unpriced_calls"]) == (3, 2, 1)
     assert total["input_tokens"] == 300
     assert child_view.json()["model_cost"]["cost_usd"] == "0.02"
+    rows = {row["task_id"]: row for row in total["by_task"]}
+    assert rows["CST-1"]["is_parent"] is True
+    assert rows["CST-1"]["cost_usd"] == "0.01"
+    assert rows["CST-2"]["calls"] == 2
+    assert rows["CST-2"]["unpriced_calls"] == 1
+    assert rows["CST-2"]["cost_usd"] == "0.02"
+    assert "CST-3" not in rows
+    assert "by_task" not in child_view.json()["model_cost"]
+
+
+@pytest.mark.asyncio
+async def test_parent_cost_breakdown_preserves_superseded_subscription_and_empty_children(settings_app):
+    from datetime import UTC, datetime
+    from decimal import Decimal
+
+    app, factory, _ = settings_app
+    async with factory() as session:
+        project = Project(name="Breakdown", key="BRK", repository_path="/tmp/breakdown")
+        parent = Task(id="BRK-1", project=project, sequence=1, title="Parent", goal="Build")
+        replaced = Task(id="BRK-2", project=project, sequence=2, title="Old child", goal="Build", parent=parent, superseded_at=datetime.now(UTC))
+        subscribed = Task(id="BRK-3", project=project, sequence=3, title="Subscription child", goal="Build", parent=parent)
+        empty = Task(id="BRK-4", project=project, sequence=4, title="Not started", goal="Build", parent=parent)
+        session.add_all([project, parent, replaced, subscribed, empty])
+        await session.commit()
+        base = {"recorded_at": "2026-12-05T12:00:00+00:00", "profile": "plan", "input_tokens": 100, "output_tokens": 10}
+        await record_model_usage(session, parent.id, {**base, "usage_key": "parent:1", "cost_usd": "0.01"})
+        # Ownership is the event's task_id, never a self-reported payload field.
+        await record_model_usage(session, replaced.id, {**base, "usage_key": "old:1", "cost_usd": "0.02", "task_id": parent.id})
+        await record_model_usage(session, subscribed.id, {**base, "usage_key": "sub:1", "cost_usd": None, "cost_source": "subscription"})
+        # The same response reported again on another task must not be charged twice.
+        await record_model_usage(session, empty.id, {**base, "usage_key": "parent:1", "cost_usd": "99"})
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        total = (await client.get("/api/tasks/BRK-1")).json()["model_cost"]
+    rows = {row["task_id"]: row for row in total["by_task"]}
+    assert total["calls"] == 3
+    assert total["cost_usd"] == "0.03"
+    assert sum(Decimal(row["cost_usd"] or "0") for row in rows.values()) == Decimal(total["cost_usd"])
+    assert sum(row["calls"] for row in rows.values()) == total["calls"]
+    assert rows["BRK-2"]["superseded"] is True
+    assert rows["BRK-2"]["cost_usd"] == "0.02"
+    assert rows["BRK-3"]["subscription_calls"] == 1
+    assert rows["BRK-3"]["unpriced_calls"] == 0
+    assert rows["BRK-3"]["cost_usd"] is None
+    assert rows["BRK-4"]["calls"] == 0
+    assert rows["BRK-4"]["cost_usd"] is None
 
 
 @pytest.mark.asyncio
@@ -79,6 +126,10 @@ async def test_failed_planning_preserves_the_cost_of_each_format_retry(settings_
             "usage_key": session_id, "recorded_at": "2026-11-14T22:00:00+00:00", "profile": "plan",
             "model_provider": "test", "model": "example", "cost_usd": "0.01",
         }})
+        await on_event({"type": "agent.execution_completed", "payload": {
+            "profile": "plan", "provider": "test", "model": "example",
+            "session_id": session_id, "duration_seconds": 2.0, "outcome": "completed",
+        }})
         return AgentResult(session_id, 'invalid plan', (), 0)
 
     monkeypatch.setattr(FakeProvider, 'run', invalid_plan)
@@ -90,6 +141,9 @@ async def test_failed_planning_preserves_the_cost_of_each_format_retry(settings_
         result = await client.get('/api/tasks/PLN-1')
     assert result.json()['model_cost']['calls'] == 3
     assert result.json()['model_cost']['cost_usd'] == '0.03'
+    assert result.json()['agent_metrics']['jobs'] == 3
+    assert result.json()['agent_metrics']['completed'] == 3
+    assert result.json()['agent_metrics']['duration_seconds'] == 6.0
 
 
 @pytest.mark.asyncio
@@ -114,7 +168,24 @@ async def test_task_exposes_actual_agent_transitions(settings_app):
         session.add(Event(task=task, type="agent.selected", payload={
             "profile_id": 13, "profile": "coder-expert", "provider": "openrouter",
             "model": "deepseek", "session_id": "attempt-2",
+            "configuration_id": "config-expert", "configuration": {"effort": "high"},
         }))
+        session.add_all([
+            Attempt(task_id=task.id, number=1, instruction="First attempt", provider_session_id="attempt-1", outcome="validation_failed"),
+            Attempt(task_id=task.id, number=2, instruction="Retry", provider_session_id="attempt-2", outcome="verified"),
+            Event(task=parent, type="agent.execution_completed", payload={
+                "profile": "plan", "provider": "openai", "model": "gpt",
+                "session_id": "planning", "duration_seconds": 1, "outcome": "completed",
+            }),
+            Event(task=task, type="agent.execution_failed", payload={
+                "profile": "implementation", "provider": "omlx", "model": "qwen",
+                "session_id": "attempt-1", "duration_seconds": 2, "outcome": "failed",
+            }),
+            Event(task=task, type="agent.execution_completed", payload={
+                "profile": "coder-expert", "provider": "openrouter", "model": "deepseek",
+                "session_id": "attempt-2", "duration_seconds": 3, "outcome": "completed", "retry": True,
+            }),
+        ])
         await session.commit()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
@@ -125,11 +196,27 @@ async def test_task_exposes_actual_agent_transitions(settings_app):
     assert view["agent_execution"]["model"] == "deepseek"
     assert view["agent_execution"]["recorded_at"]
     assert view["agent_execution"]["task_id"] == "AGT-2"
+    assert view["agent_execution"]["configuration_id"] == "config-expert"
+    assert view["agent_execution"]["configuration"] == {"effort": "high"}
+    assert view["agent_metrics"]["jobs"] == 2
+    assert view["agent_metrics"]["failed"] == 1
+    assert view["agent_metrics"]["verified"] == 1
+    assert view["agent_metrics"]["validation_failed"] == 1
+    groups = {entry["profile"]: entry for entry in view["agent_metrics"]["by_profile"]}
+    assert groups["implementation"]["validation_failed"] == 1
+    assert groups["coder-expert"]["verified"] == 1
     assert [entry["profile"] for entry in view["agent_history"]] == ["implementation", "coder-expert"]
     parent_view = parent_response.json()
     assert parent_view["agent_execution"]["profile"] == "coder-expert"
     assert parent_view["agent_execution"]["task_id"] == "AGT-2"
     assert [entry["task_id"] for entry in parent_view["agent_history"]] == ["AGT-1", "AGT-2", "AGT-2"]
+    assert parent_view["agent_metrics"]["jobs"] == 3
+    assert parent_view["agent_metrics"]["completed"] == 2
+    assert parent_view["agent_metrics"]["duration_seconds"] == 6.0
+    assert parent_view["agent_metrics"]["verified"] == 1
+    assert parent_view["agent_metrics"]["validation_failed"] == 1
+    planning = next(entry for entry in parent_view["agent_metrics"]["by_profile"] if entry["profile"] == "plan")
+    assert planning["verified"] == planning["validation_failed"] == 0
 
 
 @pytest.mark.asyncio
@@ -191,14 +278,14 @@ async def settings_app() -> AsyncIterator[tuple[object, async_sessionmaker[Async
             text(
                 "INSERT INTO pi_runtime_settings "
                 "(id, compaction_enabled, reserve_percent, keep_recent_percent, default_packages, default_skills) "
-                "VALUES (1, true, 10, 20, '[\"superpowers\", \"ponytail\"]', '[]')"
+                "VALUES (1, true, 10, 20, '[\"ponytail\"]', '[]')"
             )
         )
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with factory() as session:
         session.add_all(
             [
-                PiPackage(source="git:superpowers", identity="superpowers", enabled=True, is_default=True, active_version="a" * 40, active_artifact_path="/tmp/superpowers"),
+                PiPackage(source="git:superpowers", identity="superpowers", enabled=False, is_default=False, active_version="a" * 40, active_artifact_path="/tmp/superpowers"),
                 PiPackage(source="git:ponytail", identity="ponytail", enabled=True, is_default=True, active_version="b" * 40, active_artifact_path="/tmp/ponytail"),
             ]
         )
@@ -423,7 +510,7 @@ async def test_model_and_pi_settings_api_exposes_effective_context_preview(
             "compaction_enabled": True,
             "reserve_percent": 15,
             "keep_recent_percent": 25,
-            "default_packages": ["superpowers", "ponytail"],
+            "default_packages": ["ponytail"],
             "default_skills": [],
         }
 
@@ -516,6 +603,30 @@ async def test_agent_profile_shows_model_context_and_allows_a_profile_cap(settin
         assert invalid_model.status_code == 422
         invalid_global = await client.patch("/api/settings/pi", json={"keep_recent_percent": 80})
         assert invalid_global.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_profile_execution_policy_round_trip_and_inheritance(settings_app) -> None:
+    app, factory, _ = settings_app
+    async with factory() as session:
+        session.add(AgentProfile(name="implementation", provider="pi"))
+        await session.commit()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        client.headers["Origin"] = "http://test"
+        policy = {"max_attempts": 2, "max_escalations": 0, "max_tool_calls": 15, "max_cost_usd": "0.50"}
+        result = await client.patch("/api/agent-profiles/implementation", json={"execution_policy": policy})
+        assert result.status_code == 200
+        assert result.json()["execution_policy"] == {**policy, "max_cost_usd": "0.5"}
+        unchanged = await client.patch("/api/agent-profiles/implementation", json={"effort": "high"})
+        assert unchanged.json()["execution_policy"] == result.json()["execution_policy"]
+        listed = await client.get("/api/agent-profiles")
+        assert listed.json()[0]["execution_policy"] == result.json()["execution_policy"]
+        for invalid in (None, {"max_attempts": False}, {"max_cost_usd": "NaN"}, {"extra": 1}):
+            rejected = await client.patch("/api/agent-profiles/implementation", json={"execution_policy": invalid})
+            assert rejected.status_code == 422
+        cleared = await client.patch("/api/agent-profiles/implementation", json={"execution_policy": {}})
+        assert cleared.json()["execution_policy"] == {}
 
 
 @pytest.mark.asyncio
@@ -615,7 +726,7 @@ async def test_agent_profiles_select_known_skills_and_keep_core_skills(
         saved_defaults = await client.patch(
             "/api/settings/pi",
             json={
-                "default_packages": ["superpowers", "ponytail"],
+                "default_packages": ["ponytail"],
                 "default_skills": ["carlo-ui-design"],
             },
         )
@@ -639,8 +750,8 @@ async def test_agent_profiles_select_known_skills_and_keep_core_skills(
     assert skills["carlo-ui-design"]["source"] == "carlo"
     assert skills["frontend-design"]["source"] == "managed"
     assert skills["carlo-planning"]["required_profiles"] == ["plan", "technical-plan"]
-    assert {item["name"] for item in packages.json()} == {"ponytail", "superpowers"}
-    assert defaults.json()["default_packages"] == ["superpowers", "ponytail"]
+    assert {item["name"] for item in packages.json()} == {"ponytail"}
+    assert defaults.json()["default_packages"] == ["ponytail"]
     assert saved_defaults.json()["default_skills"] == ["carlo-ui-design"]
     assert updated.status_code == 200
     assert updated.json()["default_packages"] == ["ponytail"]
