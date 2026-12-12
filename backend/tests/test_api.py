@@ -47,6 +47,99 @@ async def test_health_checks_database_without_authentication() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("accept", [True, False])
+async def test_advisor_parent_amendment_needs_approval_before_revalidation(tmp_path: Path, accept: bool) -> None:
+    from carlo.git import GitWorkspace
+    from carlo.orchestrator import Orchestrator
+    from tests.test_orchestration import empty_orchestration_store, repository_at
+    from tests.test_work_package_escalation import package
+
+    engine, factory = await empty_orchestration_store()
+    async with engine.begin() as connection:
+        await connection.execute(text("TRUNCATE users RESTART IDENTITY CASCADE"))
+    await bootstrap_admin(factory, "admin", "admin-password")
+    repository = repository_at(tmp_path / "repo")
+    workspace = GitWorkspace(repository, "carlo-Dev")
+    checkout = await workspace.start("TST-1", "Parent")
+    head = await workspace.checkpoint(checkout, "Prepared checkout")
+    before, after = "test -f README.old.md", "test -f README.md"
+    item = package()
+    item["verification"]["commands"] = [before]
+    async with factory() as session:
+        await add_managed_profiles(session, "implementation", "advisor")
+        project = Project(name="Test", key="TST", repository_path=str(repository))
+        parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Delivery",
+                      status=TaskStatus.FAILED, stage=TaskStage.BLOCKED, approved_plan_revision=1)
+        child = Task(id="TST-2", project=project, sequence=2, title="Finish", goal="Verify",
+                     parent=parent, subtask_position=0, status=TaskStatus.FAILED, stage=TaskStage.BLOCKED,
+                     approved_plan_revision=1, branch_name=checkout.branch,
+                     worktree_path=str(checkout.path), checkpoint_sha=head)
+        session.add_all([
+            parent, child,
+            Event(task=parent, type="git.task_started", payload={
+                "checkpoint": head, "branch": checkout.branch, "path": str(checkout.path),
+            }),
+            PlanRevision(task=parent, revision=1, brief_markdown="Brief", plan_markdown="Parent plan",
+                         metadata_json={"validation_commands": [before], "delivery": delivery_contract(before)},
+                         approved_at=datetime.now(UTC)),
+            PlanRevision(task=child, revision=1, brief_markdown="Brief", plan_markdown="Last slice",
+                         metadata_json={"implementation_tasks": [item]}, approved_at=datetime.now(UTC)),
+        ])
+        await session.flush()
+        attempt = Attempt(task_id=child.id, number=1, instruction="Original", outcome="validation_failed")
+        session.add(attempt)
+        await session.flush()
+        session.add(ValidationRun(task_id=child.id, attempt_id=attempt.id, command=before, exit_code=1,
+                                  classification="PARTIALLY_VERIFIED", summary="README moved"))
+        await session.commit()
+
+    class Advisor:
+        async def run(self, profile, instruction, cwd, session_id, on_event=None):
+            assert profile.name == "advisor"
+            assert '"plan_task_id": "TST-1", "plan_revision": 1' in instruction
+            return AgentResult(session_id, json.dumps({
+                "action": "revise_parent_validation", "diagnosis": "README moved",
+                "changes": [{"before": before, "after": after}],
+            }), (), 0)
+
+    provider = Advisor()
+    orchestrator = Orchestrator(engine, factory, ImplementationPipeline(factory, provider, tmp_path / "artifacts").run)
+    app = create_app(factory, provider, Settings(app_origin="http://test"))
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        client.headers["Origin"] = "http://test"
+        assert (await client.post("/api/tasks/TST-2/retry")).status_code == 200
+        assert await orchestrator.run_next() == "TST-2"
+        assert await orchestrator.run_next() is None
+        parent_view = (await client.get("/api/tasks/TST-1")).json()
+        child_view = (await client.get("/api/tasks/TST-2")).json()
+        assert parent_view["approved_plan_revision"] == 1
+        assert parent_view["plan"]["revision"] == 1
+        assert child_view["stage"] == "blocked"
+        assert child_view["validation_amendment"] == parent_view["validation_amendment"]
+        assert child_view["validation_amendment"]["changes"] == [{"before": before, "after": after}]
+        assert (await client.post("/api/tasks/TST-2/retry")).status_code == 409
+        decision = {"revision": 2, "version": parent_view["version"], "accept": accept}
+        assert (await client.post("/api/tasks/TST-1/approve", json=decision)).status_code == 200
+        assert (await client.post("/api/tasks/TST-1/approve", json=decision)).status_code == 409
+        reviewed = (await client.get("/api/tasks/TST-2")).json()["validation_amendment"]
+        assert reviewed["status"] == ("approved" if accept else "rejected")
+        assert reviewed["reason"] == "README moved"
+
+    assert await orchestrator.run_next() == ("TST-2" if accept else None)
+    async with factory() as session:
+        parent = await session.get(Task, "TST-1")
+        child = await session.get(Task, "TST-2")
+        runs = list(await session.scalars(select(ValidationRun).order_by(ValidationRun.id)))
+        assert child.checkpoint_sha == head
+        assert parent.approved_plan_revision == (2 if accept else 1)
+        assert child.approved_plan_revision == 1
+        assert child.status == (TaskStatus.DONE if accept else TaskStatus.FAILED)
+        assert [run.command for run in runs] == ([before, after] if accept else [before])
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_validation_logs_require_login_match_task_and_stay_inside_artifact_root(tmp_path: Path) -> None:
     from tests.test_orchestration import empty_orchestration_store
 
@@ -58,6 +151,23 @@ async def test_validation_logs_require_login_match_task_and_stay_inside_artifact
     root.mkdir()
     log = root / "validation.log"
     log.write_text("full output: 7 skipped")
+    report_directory = log.with_suffix(".report")
+    report_directory.mkdir()
+    (report_directory / "junit.xml").write_text(
+        '<testsuite><testcase classname="jobs" name="test_retry" time="0.5">'
+        '<failure message="Retry duplicated"/></testcase><testcase name="test_ack"/></testsuite>'
+    )
+    png = b"\x89PNG\r\n\x1a\n" + b"test image"
+    (report_directory / "01 Before retry.png").write_bytes(png)
+    (report_directory / "wrong.png").write_text("<html>not an image</html>")
+    (root / "private.png").write_bytes(png)
+    (report_directory / "linked.png").symlink_to(root / "private.png")
+    project_report = tmp_path / ".artifacts" / "xcode" / "report"
+    project_report.mkdir(parents=True)
+    started = datetime.now(UTC)
+    (project_report / "ios-e2e.xml").write_text('<testsuite><testcase name="test_relaunch"/></testsuite>')
+    (project_report / "02 After relaunch.png").write_bytes(png + b"project report")
+    finished = datetime.now(UTC)
     outside = tmp_path / "private.log"
     outside.write_text("must not leak")
     link = root / "linked.log"
@@ -69,18 +179,47 @@ async def test_validation_logs_require_login_match_task_and_stay_inside_artifact
         session.add_all([first, second])
         await session.flush()
         runs = [ValidationRun(task_id=first.id, command="test", classification="TESTS_SKIPPED", summary="7 skipped", artifact_path=str(path)) for path in (log, outside, link)]
+        runs[0].command = "pytest --junitxml .artifacts/xcode/report/ios-e2e.xml"
+        runs[0].exit_code = 1
+        runs[0].created_at, runs[0].updated_at = started, finished
         session.add_all(runs)
         await session.commit()
     app = create_app(factory, FakeProvider(""), Settings(app_origin="http://test", artifact_root=str(root)))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         route = f"/api/tasks/TST-1/validations/{runs[0].id}/log"
+        report_route = route.removesuffix("/log") + "/report"
         assert (await client.get(route)).status_code == 401
+        assert (await client.get(report_route)).status_code == 401
+        screenshot_route = report_route + "/screenshots/"
+        assert (await client.get(screenshot_route + "01%20Before%20retry.png")).status_code == 401
         await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
         response = await client.get(route + "?tail=7")
         assert response.status_code == 200
         assert response.json()["content"] == "skipped"
         assert (await client.get(route + "?tail=999999")).status_code == 422
         assert (await client.get(f"/api/tasks/TST-2/validations/{runs[0].id}/log")).status_code == 404
+        assert (await client.get(report_route.replace("TST-1", "TST-2"))).status_code == 404
+        response = await client.get(report_route)
+        assert response.json() == {
+            "cases": [
+                {"name": "jobs.test_retry", "status": "failure", "duration": "0.5", "detail": "Retry duplicated"},
+                {"name": "test_ack", "status": "passed", "duration": None, "detail": ""},
+                {"name": "test_relaunch", "status": "passed", "duration": None, "detail": ""},
+            ],
+            "screenshots": [
+                {"file": "01 Before retry.png", "name": "01 Before retry", "test": None},
+                {"file": "project/02 After relaunch.png", "name": "02 After relaunch", "test": None},
+            ],
+            "errors": [],
+        }
+        response = await client.get(screenshot_route + "01%20Before%20retry.png")
+        assert response.headers["content-type"] == "image/png"
+        assert response.content == png
+        response = await client.get(screenshot_route + "project/02%20After%20relaunch.png")
+        assert response.headers["content-type"] == "image/png"
+        assert response.content == png + b"project report"
+        for name in ("linked.png", "wrong.png", "%2e%2e/private.png"):
+            assert (await client.get(screenshot_route + name)).status_code == 404
         for run in runs[1:]:
             assert (await client.get(f"/api/tasks/TST-1/validations/{run.id}/log")).status_code == 404
     await engine.dispose()
@@ -186,7 +325,13 @@ async def test_technical_replan_stops_active_child_and_queues_fresh_planning(
         if pending_revision:
             assert before.json()["plan"]["revision"] == 3
         assert (await client.post("/api/tasks/TST-1/replan-technical")).status_code == 409
-        response = await client.post("/api/tasks/TST-2/replan-technical")
+        url = "/api/tasks/TST-2/replan-technical"
+        note = "Split the remaining work.\nRun the retry test first."
+        if pending_revision:
+            assert (await client.post(url, json={"note": "x" * 4001})).status_code == 422
+            response = await client.post(url, json={"note": f"  {note}\n"})
+        else:
+            response = await client.post(url)
         assert response.status_code == 200
         assert (response.json()["status"], response.json()["stage"], response.json()["approved_plan_revision"]) == (
             "READY", "queued", 1,
@@ -201,6 +346,7 @@ async def test_technical_replan_stops_active_child_and_queues_fresh_planning(
         assert attempt is not None and attempt.outcome == "interrupted"
         assert event is not None and event.payload["previous_revision"] == 2
         assert event.payload["superseded_revisions"] == ([3] if pending_revision else [])
+        assert event.payload.get("note") == (note if pending_revision else None)
     await engine.dispose()
 
 
@@ -280,8 +426,9 @@ async def test_legacy_child_can_regenerate_without_touching_done_sibling(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_note", [False, True])
 async def test_parent_replan_uses_child_failure_evidence_without_changing_children(
-    tmp_path: Path,
+    tmp_path: Path, with_note: bool,
 ) -> None:
     repository = tmp_path / "repo"
     repository.mkdir()
@@ -423,7 +570,11 @@ async def test_parent_replan_uses_child_failure_evidence_without_changing_childr
         assert before["execution_summary"]["tool_calls"] == 3
         assert before["execution_summary"]["outside_reads"] == 1
         assert before["replan_allowed"] is True
-        response = await client.post("/api/tasks/PHOTO-1/regenerate-plan")
+        note = "Verifica prima la regressione del retry."
+        if with_note:
+            response = await client.post("/api/tasks/PHOTO-1/replan", json={"note": note})
+        else:
+            response = await client.post("/api/tasks/PHOTO-1/regenerate-plan")
         assert response.status_code == 200
         replanned = response.json()
         assert replanned["stage"] == "awaiting_approval"
@@ -439,7 +590,12 @@ async def test_parent_replan_uses_child_failure_evidence_without_changing_childr
     assert "context-limit events: 1" in instruction
     assert "fits one agent context" in instruction
     assert "Do not create validation-only tasks" in instruction
+    assert (note in instruction) == with_note
     async with factory() as session:
+        event = await session.scalar(select(Event).where(
+            Event.task_id == "PHOTO-1", Event.type == "task.replan.started"
+        ))
+        assert event is not None and event.payload.get("note") == (note if with_note else None)
         child = await session.get(Task, "PHOTO-2")
         assert child.status == TaskStatus.FAILED
         assert child.superseded_at is None

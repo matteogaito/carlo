@@ -116,6 +116,15 @@ export interface Task {
   superseded_at?: string | null
   replan_allowed?: boolean
   technical_replan_allowed?: boolean
+  validation_amendment?: {
+    parent_id: string
+    child_id: string
+    base_revision: number
+    revision: number
+    status: 'pending' | 'approved' | 'rejected'
+    reason: string
+    changes: { before: string; after: string }[]
+  }
   delete_allowed?: boolean
   agent_execution?: AgentExecution | null
   agent_history?: AgentExecution[]
@@ -150,6 +159,18 @@ export interface Task {
     progress: Record<string, unknown>
     artifact_path: string | null
     created_at: string
+    updated_at?: string
+    checkpoint_sha?: string | null
+    model_calls?: number
+    tool_calls?: number | null
+    output_tokens?: number
+    output_limits?: {
+      recorded_at: string | null
+      model: string | null
+      output_tokens: number | null
+      max_output_tokens: number | null
+      reasoning_only: boolean | null
+    }[]
   }[]
   validations?: {
     id?: number
@@ -466,7 +487,34 @@ export interface AgentPackage {
   last_update_error?: string | null
 }
 
+export interface DownloadArtifact {
+  id: string
+  delivery_id: number
+  project_id: number
+  project_name: string
+  project_key: string
+  task_id: string
+  task_title: string
+  commit_sha: string
+  name: string
+  label: string
+  size_bytes: number
+  sha256: string
+  instructions: string
+  verified: boolean
+  created_at: string
+  url: string
+}
+
+export type TestReport = {
+  cases: { name: string; status: string; duration?: string | number | null; detail: string }[]
+  screenshots: { file: string; name: string; test: string | null }[]
+  errors: string[]
+}
+
 export interface Api {
+  importDownload(projectId: number, input: { task_id: string; path: string; label: string; instructions: string }): Promise<DownloadArtifact[]>
+  listDownloads(projectId?: number, taskId?: string, before?: number): Promise<{ items: DownloadArtifact[]; next_before: number | null }>
   me(): Promise<User>
   login(username: string, password: string): Promise<User>
   logout(): Promise<void>
@@ -487,12 +535,13 @@ export interface Api {
   applyDiscoveryFix(id: number): Promise<Task>
   getTask(id: string): Promise<Task>
   getValidationLog(taskId: string, validationId: number): Promise<{ content: string; tail_bytes: number }>
+  getValidationReport(taskId: string, validationId: number): Promise<TestReport>
   deleteTask(id: string): Promise<void>
   createProject(input: Pick<Project, 'name' | 'key' | 'repository_path'>): Promise<Project>
   createTask(input: Pick<Task, 'project_id' | 'title' | 'goal'> & { prompt_filename?: string }): Promise<Task>
   startPlanning(id: string): Promise<Task>
-  replanTask(id: string): Promise<Task>
-  replanTechnicalTask(id: string): Promise<Task>
+  replanTask(id: string, note?: string): Promise<Task>
+  replanTechnicalTask(id: string, note?: string): Promise<Task>
   reworkTask(id: string): Promise<Task>
   retrySubtask(id: string): Promise<Task>
   stopTask(id: string): Promise<Task>
@@ -500,7 +549,7 @@ export interface Api {
   resumeTask(id: string): Promise<Task>
   reorderTasks(taskIds: string[]): Promise<Task[]>
   answerPlanning(id: string, answer: string): Promise<Task>
-  approvePlan(id: string, revision: number, version: number): Promise<Task>
+  approvePlan(id: string, revision: number, version: number, accept?: boolean): Promise<Task>
   listProjectActions(projectId: number): Promise<ActionCatalog>
   listActionRuns(projectId?: number): Promise<ActionRun[]>
   getActionRun(id: number): Promise<ActionRun>
@@ -562,6 +611,14 @@ async function request<T>(path: string, init?: RequestInit, requireAuthenticatio
 }
 
 export const httpApi: Api = {
+  importDownload: (projectId, input) => request(`/api/projects/${projectId}/downloads`, { method: 'POST', body: JSON.stringify(input) }),
+  listDownloads: (projectId, taskId, before) => {
+    const query = new URLSearchParams()
+    if (projectId) query.set('project_id', String(projectId))
+    if (taskId) query.set('task_id', taskId)
+    if (before) query.set('before', String(before))
+    return request(`/api/downloads?${query}`)
+  },
   me: () => request('/api/auth/me'),
   login: (username, password) => request('/api/auth/login', {
     method: 'POST',
@@ -595,12 +652,17 @@ export const httpApi: Api = {
   applyDiscoveryFix: (id) => request(`/api/discoveries/${id}/apply-fix`, { method: 'POST' }),
   getTask: (id) => request(`/api/tasks/${id}`),
   getValidationLog: (taskId, validationId) => request(`/api/tasks/${taskId}/validations/${validationId}/log`),
+  getValidationReport: (taskId, validationId) => request(`/api/tasks/${encodeURIComponent(taskId)}/validations/${validationId}/report`),
   deleteTask: (id) => request(`/api/tasks/${id}`, { method: 'DELETE' }),
   createProject: (input) => request('/api/projects', { method: 'POST', body: JSON.stringify(input) }),
   createTask: (input) => request('/api/tasks', { method: 'POST', body: JSON.stringify(input) }),
   startPlanning: (id) => request(`/api/tasks/${id}/plan`, { method: 'POST' }),
-  replanTask: (id) => request(`/api/tasks/${id}/replan`, { method: 'POST' }),
-  replanTechnicalTask: (id) => request(`/api/tasks/${id}/replan-technical`, { method: 'POST' }),
+  replanTask: (id, note) => request(`/api/tasks/${id}/replan`, {
+    method: 'POST', body: note ? JSON.stringify({ note }) : undefined,
+  }),
+  replanTechnicalTask: (id, note) => request(`/api/tasks/${id}/replan-technical`, {
+    method: 'POST', body: note ? JSON.stringify({ note }) : undefined,
+  }),
   reworkTask: (id) => request(`/api/tasks/${id}/rework`, { method: 'POST' }),
   retrySubtask: (id) => request(`/api/tasks/${id}/retry`, { method: 'POST' }),
   stopTask: (id) => request(`/api/tasks/${id}/stop`, { method: 'POST' }),
@@ -608,9 +670,9 @@ export const httpApi: Api = {
   resumeTask: (id) => request(`/api/tasks/${id}/resume`, { method: 'POST' }),
   reorderTasks: (taskIds) => request('/api/tasks/reorder', { method: 'POST', body: JSON.stringify({ task_ids: taskIds }) }),
   answerPlanning: (id, answer) => request(`/api/tasks/${id}/plan/answer`, { method: 'POST', body: JSON.stringify({ answer }) }),
-  approvePlan: (id, revision, version) => request(`/api/tasks/${id}/approve`, {
+  approvePlan: (id, revision, version, accept) => request(`/api/tasks/${id}/approve`, {
     method: 'POST',
-    body: JSON.stringify({ revision, version }),
+    body: JSON.stringify({ revision, version, accept }),
   }),
   listProjectActions: (projectId) => request(`/api/projects/${projectId}/actions`),
   listActionRuns: (projectId) => request(`/api/action-runs${projectId ? `?project_id=${projectId}` : ''}`),

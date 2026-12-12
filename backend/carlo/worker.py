@@ -174,7 +174,9 @@ async def run() -> None:
         )
     await record_startup(factory, settings.pi_executable, event_type="worker.started")
     if notifier is not None:
-        notifier_task = asyncio.create_task(notification_loop(notifier))
+        notifier_task = asyncio.create_task(
+            notification_loop(notifier, lambda: orchestrator.active_task_id)
+        )
     else:
         logger.info("Telegram notifications disabled: configure token and chat ID")
     await ensure_pi_resources(

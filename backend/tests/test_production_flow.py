@@ -1,5 +1,6 @@
 from pathlib import Path
 import base64
+import json
 import os
 import signal
 import subprocess
@@ -288,6 +289,39 @@ def test_production_template_and_commands_are_complete() -> None:
     assert "--reload" not in prod_recipe
 
 
+def test_versioned_build_reserves_numbers_and_records_git_state(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    state = tmp_path / "state"
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    subprocess.run([
+        "git", "-C", str(source), "-c", "user.name=CARLO test",
+        "-c", "user.email=carlo-test@example.test", "commit", "-q", "--allow-empty", "-m", "Initial commit",
+    ], check=True)
+    revision = subprocess.check_output(["git", "-C", str(source), "rev-parse", "--short=12", "HEAD"], text=True).strip()
+    command = ["/bin/bash", str(ROOT / "scripts" / "versioned-build.sh"), str(state), str(source)]
+    print_metadata = [
+        sys.executable, "-c",
+        'import json, os; print(json.dumps({key: os.environ["VITE_CARLO_BUILD_" + key] '
+        'for key in ("NUMBER", "REVISION", "DIRTY", "TIME")}))',
+    ]
+
+    clean = subprocess.check_output([*command, *print_metadata], text=True)
+    assert clean.splitlines()[0] == "CARLO build #1"
+    clean_metadata = json.loads(clean.splitlines()[1])
+    assert clean_metadata["DIRTY"] == ""
+    (source / "local.txt").write_text("Local edits")
+    failed = subprocess.run([*command, "/usr/bin/false"], capture_output=True, text=True)
+    assert failed.returncode == 1
+    dirty = subprocess.check_output([*command, *print_metadata], text=True)
+    dirty_metadata = json.loads(dirty.splitlines()[1])
+    assert clean_metadata["NUMBER"] == "1"
+    assert dirty_metadata["NUMBER"] == "3"
+    assert dirty_metadata["DIRTY"] == "1"
+    assert clean_metadata["REVISION"] == dirty_metadata["REVISION"] == revision
+    assert dirty_metadata["TIME"].endswith("Z")
+
+
 def test_deploy_is_cross_platform_and_unprivileged() -> None:
     makefile = (ROOT / "Makefile").read_text()
     deploy = (ROOT / "scripts" / "deploy.sh").read_text()
@@ -297,6 +331,7 @@ def test_deploy_is_cross_platform_and_unprivileged() -> None:
         assert target in makefile
     assert "./scripts/deploy.sh stop" in makefile
     assert "    stop)" in deploy
+    assert 'scripts/versioned-build.sh" "$state_root" "$CARLO_SOURCE_ROOT"' in deploy
     assert "        stop_services" in deploy
     assert "install-mac:" not in makefile
     assert "status-mac:" not in makefile

@@ -1,5 +1,20 @@
 # Frontend code index
 
+## Project downloads
+
+A single Download tab lists archived deliveries across projects, with project and
+task filters, cursor pagination, version/task links, size, date, instructions and
+SHA-256. Links download authenticated immutable copies, not live working files.
+Delivery events refresh the list; stale responses cannot overwrite newer filters.
+An explicit import form archives existing files by project/task/path. Imported
+files are visibly distinguished from validated deliveries and have no build SHA.
+
+- View and list states: `src/DownloadsView.tsx::DownloadsView`
+- API contract: `src/api.ts::DownloadArtifact`, `httpApi.listDownloads`
+- Navigation and task link: `src/App.tsx::App`, `TaskDetail`
+- Localized copy: `src/locales/en.json`, `src/locales/it.json` (`downloads.*`)
+
+
 ## User interface language
 
 English and Italian copy lives in flat JSON catalogs with stable keys. Browser
@@ -105,12 +120,14 @@ The task plan keeps the active execution package in `implementation_tasks` and t
 - Plan rendering: `src/App.tsx::StructuredPlan`
 - Metadata shape: `src/api.ts::Plan`
 
-## Technical replan action
+## Replan actions
+
+Both replan actions open a confirmation dialog with optional instructions for the planner.
 
 The child task Actions menu uses `technical_replan_allowed` from the approved revision, so a newer unapproved revision does not hide the action. The API action queues planning and archives unverified checkout changes before the new plan runs.
 
-- Button: `src/App.tsx::TaskDetail`
-- API call: `src/api.ts::replanTechnicalTask`
+- Buttons and dialog: `src/App.tsx::TaskDetail`, `src/App.tsx::ReplanDialog`
+- API calls: `src/api.ts::replanTask`, `src/api.ts::replanTechnicalTask`
 
 ## Agent context limits
 
@@ -130,17 +147,43 @@ and stop later activity after recorded charges reach the cap.
 
 ## Actionable task failures
 
-Task detail highlights all current failed checks after the plan, with command,
+Task detail highlights all current failed checks below the task controls, with command,
 exit code, attempt, timestamp and recorded output. Stop-policy reasons appear
 separately after the failed checks. Validation rows can load the last 64 KB of
 their log on demand through the authenticated API, with loading/error/retry states.
 Failure selection excludes evidence
 before the latest execution/attempt, including when recent activity is truncated.
-Specific Advisor/runtime/limit reasons are retained over generic failed outcomes.
+Specific Advisor/runtime/limit reasons take precedence over generic outcomes.
+Watchdog interruptions show the time, interruption count and interrupted command
+from the same run when recorded. A blocked parent links to the affected child.
 Activity shows validation command exit codes and error/reason text.
 
 - Failure summary and event details: `src/App.tsx::TaskDetail`
 - Expandable validation evidence: `src/App.tsx::ValidationEvidence`, `src/api.ts::getValidationLog`
+
+Attempts keep model and tool totals distinct from per-response truncations and
+show the verified commit when the attempt passed validation.
+
+- Attempt evidence: `src/App.tsx::AttemptEvidence`
+
+## Test reports
+
+The task action bar links to a dedicated report tab. The authenticated page groups
+validation runs by local date and opens the newest run by default. Each run
+loads its test cases, failure details, screenshot gallery and validation log.
+
+- Page and entry link: `src/App.tsx::TestReportPage`, `TaskDetail`
+- Date groups and run reports: `src/App.tsx::TaskTestReports`, `TestRun`
+- Report API: `src/api.ts::getValidationReport`
+
+## Build footer
+
+The footer identifies the UI loaded by the browser. The deploy script reserves a
+local build number and passes the revision, build time and working-tree state
+to Vite. The version opens a history of releases and builds from `../CHANGELOG.md`.
+
+- Footer and history: `src/BuildFooter.tsx::BuildFooter`
+- Counter and build metadata: `../scripts/versioned-build.sh`, called by `../scripts/deploy.sh`
 
 ## Compact home navigation
 

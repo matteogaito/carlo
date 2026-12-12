@@ -42,7 +42,7 @@ async def test_structured_skips_survive_successful_trailing_output_and_reach_ret
               'skip_reasons': [{'test': 'AppUITests/SettingsTests/testOpen', 'message': 'Guard skipped before launch',
                                 'file': 'SettingsTests.swift', 'line': '35'}]}
 
-    async def results(directory):
+    async def results(directory, report_directory):
         return [report] if list(directory.glob('*.json')) else []
 
     monkeypatch.setattr('carlo.orchestrator.read_results', results)
@@ -104,11 +104,16 @@ async def test_validation_runs_catalog_compile_and_following_checks_as_a_shell_p
         assert batch.passed, batch.summary
         assert json.loads((tmp_path / 'args.json').read_text()) == ['--output-directory', str(output)]
         assert 'catalog verified' in batch.summary
-        plan.metadata_json = {'validation_commands': ["printf 'started' > marker.txt && false && touch should-not-run"]}
+        plan.metadata_json = {'validation_commands': [
+            "mkdir -p .artifacts/xcode/report && "
+            "printf '<testsuite><testcase name=\"test_catalog\"/></testsuite>' > .artifacts/xcode/report/junit.xml && "
+            "printf 'started' > marker.txt && false && touch should-not-run"
+        ]}
         batch = await pipeline._validate(task, plan, Checkout('main', tmp_path), attempt.id, 2)
         assert not batch.passed
         assert (tmp_path / 'marker.txt').read_text() == 'started'
         assert not (tmp_path / 'should-not-run').exists()
+        assert (tmp_path / 'artifacts' / task.id / 'attempt-2' / 'validation-1.report' / 'project' / 'junit.xml').is_file()
         plan.metadata_json = {'validation_commands': ['false | cat']}
         batch = await pipeline._validate(task, plan, Checkout('main', tmp_path), attempt.id, 3)
         assert not batch.passed, 'A pipe must not hide the failing check'

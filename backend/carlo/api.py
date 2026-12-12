@@ -39,6 +39,7 @@ from .subscription_auth import SubscriptionAuth, SubscriptionAuthError, KIND as 
 from .actions import ActionConfigError, load_catalog, preflight
 from .config import Settings
 from .execution_policy import normalize_execution_policy
+from .validation_review import AMENDMENT, pending_validation_amendment
 from .agent_activity import record_agent_event, record_agent_selection, summarize_agent_executions
 from .model_usage import model_pricing, record_model_usage, recover_model_usage, summarize_model_usage
 from .model_providers import (
@@ -59,6 +60,11 @@ from .model_providers import (
 from .domain import InvalidTransition, TaskStage, TaskStatus, transition
 from .git import parent_branch_name
 from .project_files import list_files as list_project_files, read_file as read_project_file
+from .downloads import DeliveryError, archive_delivery, archived_file, download_entries
+from .test_reports import (
+    IMAGE_TYPES, PROJECT_REPORT_ARCHIVE, PROJECT_REPORT_PATH, read_report, report_directory,
+    screenshot_file, snapshot_project_report,
+)
 from .models import AgentProfile as AgentProfileRecord
 from .maintenance import record_startup
 from .models import (
@@ -90,6 +96,8 @@ from .telegram import TelegramNotifier, TelegramTransport, telegram_enabled
 
 from .tasks import TaskCreationError, create_task as create_task_record
 from .planning import (
+    DeliveryArtifact,
+    DeliveryContract,
     FeatureTask,
     ImplementationTask,
     PlanMetadata,
@@ -102,6 +110,11 @@ from .planning import (
     proposal_source,
     require_delivery,
 )
+
+
+class DownloadImport(DeliveryArtifact):
+    task_id: str = Field(min_length=1, max_length=80)
+    instructions: str = Field(default="", max_length=8000)
 
 
 class ProjectCreate(BaseModel):
@@ -151,9 +164,14 @@ class PlanningAnswer(BaseModel):
     answer: str = Field(min_length=1, max_length=1024 * 1024)
 
 
+class ReplanRequest(BaseModel):
+    note: str = Field(default="", max_length=4000)
+
+
 class Approval(BaseModel):
     revision: int
     version: int
+    accept: bool = True
 
 
 class ProfileUpdate(BaseModel):
@@ -466,6 +484,56 @@ async def approve_plan_revision(
     elif children:
         session.add(Event(task=task, type="subtasks.created", payload={"children": [child.id for child in children]}))
     return children
+
+
+async def _decide_validation_amendment(
+    session: AsyncSession, parent: Task, plan: PlanRevision, accept: bool,
+) -> None:
+    proposal = plan.metadata_json[AMENDMENT]
+    child = await session.get(Task, proposal["child_id"], with_for_update=True)
+    if (
+        parent.parent_task_id is not None or parent.stage != TaskStage.BLOCKED
+        or parent.approved_plan_revision != proposal["base_revision"]
+        or plan.approved_at is not None or proposal.get("rejected_at")
+        or child is None or child.parent_task_id != parent.id or child.superseded_at is not None
+        or child.stage != TaskStage.BLOCKED or child.approved_plan_revision != proposal["child_revision"]
+    ):
+        raise HTTPException(409, "validation amendment is no longer pending on this plan")
+    now = datetime.now(UTC)
+    details = {
+        "revision": plan.revision, "parent_task_id": parent.id, "child_id": child.id,
+        "reason": proposal["reason"],
+    }
+    if accept:
+        previous_attempt = await session.scalar(select(func.coalesce(func.max(Attempt.number), 0)).where(
+            Attempt.task_id == child.id,
+        ))
+        plan.approved_at = now
+        parent.approved_plan_revision = plan.revision
+        parent.status, parent.stage = TaskStatus.IN_PROGRESS, TaskStage.IMPLEMENTING
+        child.status, child.stage = TaskStatus.IN_PROGRESS, TaskStage.VALIDATING
+        child.active_profile_id = None
+        session.add_all([
+            Attempt(
+                task_id=child.id, number=previous_attempt + 1,
+                instruction="Revalidate the existing checkout after approval of the parent validation amendment",
+                progress={AMENDMENT: plan.revision},
+            ),
+            Event(task=child, type="task.retry.started", payload={
+                "previous_attempt": previous_attempt, "fresh_checkout": False,
+                "parent_validation_revision": plan.revision,
+            }),
+        ])
+    else:
+        plan.metadata_json = {**plan.metadata_json, AMENDMENT: {**proposal, "rejected_at": now.isoformat()}}
+        parent.status = child.status = TaskStatus.FAILED
+    parent.version += 1
+    child.version += 1
+    decision = "approved" if accept else "rejected"
+    session.add_all([
+        Event(task=parent, type=f"plan.validation_amendment_{decision}", payload=details),
+        Event(task=child, type=f"advisor.parent_validation_{decision}", payload=details),
+    ])
 
 
 def _proposal_implementation_tasks(
@@ -902,6 +970,61 @@ def create_app(
     ) -> list[dict[str, Any]]:
         projects = (await session.scalars(select(Project).order_by(Project.key))).all()
         return [_project_view(project) for project in projects]
+
+    @api.get("/downloads")
+    async def list_downloads(
+        project_id: int | None = None, task_id: str | None = None,
+        limit: int = Query(default=50, ge=1, le=100), before: int | None = None,
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        query = select(Event, Project.name, Project.key, Task.title).join(Task, Event.task_id == Task.id).join(
+            Project, Task.project_id == Project.id,
+        ).where(Event.type == "delivery.published")
+        if project_id is not None:
+            query = query.where(Project.id == project_id)
+        if task_id is not None:
+            query = query.where(Task.id == task_id)
+        if before is not None:
+            query = query.where(Event.sequence < before)
+        rows = (await session.execute(query.order_by(Event.sequence.desc()).limit(limit + 1))).all()
+        page = rows[:limit]
+        return {"items": [item for event, name, key, title in page for item in download_entries(event, name, key, title)],
+                "next_before": page[-1][0].sequence if len(rows) > limit else None}
+
+    @api.post("/projects/{project_id}/downloads", status_code=201)
+    async def import_download(
+        project_id: int, payload: DownloadImport, session: AsyncSession = Depends(get_session),
+    ) -> list[dict[str, Any]]:
+        project = await session.get(Project, project_id)
+        task = await session.get(Task, payload.task_id)
+        if project is None or task is None or task.project_id != project_id:
+            raise HTTPException(404, "project or task not found")
+        delivery = DeliveryContract(
+            summary=payload.instructions or payload.label or payload.path,
+            evidence=["manual-import"], outputs=[payload.path], commands=["manual-import"],
+            artifacts=[DeliveryArtifact(path=payload.path, label=payload.label)],
+        )
+        try:
+            event = await archive_delivery(session, task, Path(project.repository_path), Path(settings.artifact_root),
+                                           "", delivery, verified=False)
+        except DeliveryError as error:
+            raise HTTPException(422, str(error)) from error
+        await session.commit()
+        return download_entries(event, project.name, project.key, task.title)
+
+    @api.get("/downloads/{delivery_id}/{file_id}")
+    async def download_artifact(
+        delivery_id: int, file_id: str, session: AsyncSession = Depends(get_session),
+    ) -> Response:
+        event = await session.get(Event, delivery_id)
+        if event is None or event.type != "delivery.published":
+            raise HTTPException(404, "download not found")
+        try:
+            path, name = archived_file(Path(settings.artifact_root), event, file_id)
+        except DeliveryError as error:
+            raise HTTPException(404, str(error)) from error
+        return FileResponse(path, filename=name, media_type="application/octet-stream",
+                            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
     @api.get("/projects/{project_id}/files")
     async def project_files(
@@ -2402,16 +2525,55 @@ def create_app(
         tail: int = Query(default=64000, ge=1, le=256000),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
-        await _task_or_404(session, task_id)
-        run = await session.scalar(select(ValidationRun).where(
-            ValidationRun.id == validation_id, ValidationRun.task_id == task_id,
-        ))
-        if run is None:
-            raise HTTPException(404, "Validation not found")
+        run = await _validation_or_404(session, task_id, validation_id)
         content = _artifact_tail(run.artifact_path, Path(settings.artifact_root).resolve(), tail)
         if content is None:
             raise HTTPException(404, "Validation log unavailable")
         return {"content": content, "tail_bytes": tail}
+
+    @api.get("/tasks/{task_id}/validations/{validation_id}/report")
+    async def validation_report(
+        task_id: str, validation_id: int,
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        run = await _validation_or_404(session, task_id, validation_id)
+        directory = report_directory(run.artifact_path, Path(settings.artifact_root).resolve())
+        import_existing = (
+            directory is not None
+            and run.exit_code is not None
+            and run.classification != "REPEAT_PREVENTED"
+            and PROJECT_REPORT_PATH.as_posix() in run.command
+            and not (directory / PROJECT_REPORT_ARCHIVE).exists()
+        )
+        if import_existing:
+            repository_path = await session.scalar(
+                select(Project.repository_path).join(Task, Task.project_id == Project.id).where(Task.id == task_id)
+            )
+            if repository_path:
+                try:
+                    await asyncio.to_thread(
+                        snapshot_project_report, Path(repository_path), directory,
+                        int(run.created_at.timestamp() * 1_000_000_000),
+                        int(run.updated_at.timestamp() * 1_000_000_000),
+                    )
+                except OSError:
+                    report = await asyncio.to_thread(read_report, directory)
+                    report["errors"].append(PROJECT_REPORT_PATH.as_posix())
+                    return report
+        return await asyncio.to_thread(read_report, directory)
+
+    @api.get("/tasks/{task_id}/validations/{validation_id}/report/screenshots/{name:path}")
+    async def validation_screenshot(
+        task_id: str, validation_id: int, name: str,
+        session: AsyncSession = Depends(get_session),
+    ) -> FileResponse:
+        run = await _validation_or_404(session, task_id, validation_id)
+        directory = report_directory(run.artifact_path, Path(settings.artifact_root).resolve())
+        image = screenshot_file(directory, name) if directory else None
+        if image is None:
+            raise HTTPException(404, "Test screenshot unavailable")
+        return FileResponse(image, media_type=IMAGE_TYPES[image.suffix.lower()],
+                            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
     @api.delete("/tasks/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
     async def delete_task(
@@ -2676,7 +2838,7 @@ def create_app(
 
     @api.post("/tasks/{task_id}/replan")
     async def replan_subtasks(
-        task_id: str, session: AsyncSession = Depends(get_session)
+        task_id: str, session: AsyncSession = Depends(get_session), payload: ReplanRequest | None = None,
     ) -> dict[str, Any]:
         task = await session.scalar(
             select(Task).where(Task.id == task_id).with_for_update()
@@ -2701,6 +2863,7 @@ def create_app(
         task.planning_cursor = None
         task.planning_question = None
         task.version += 1
+        note = payload.note.strip() if payload else ""
         session.add(
             Event(
                 task=task,
@@ -2710,10 +2873,11 @@ def create_app(
                     "previous_status": previous_status.value,
                     "previous_stage": previous_stage.value,
                     "children": [child.id for child in children],
+                    **({"note": note} if note else {}),
                 },
             )
         )
-        instruction = await _replan_instruction(session, task, children)
+        instruction = await _replan_instruction(session, task, children, note)
         await session.commit()
         try:
             return await continue_planning(task, session, instruction)
@@ -2774,9 +2938,11 @@ def create_app(
 
     @api.post("/tasks/{task_id}/replan-technical")
     async def replan_technical_task(
-        task_id: str, session: AsyncSession = Depends(get_session)
+        task_id: str, session: AsyncSession = Depends(get_session), payload: ReplanRequest | None = None,
     ) -> dict[str, Any]:
         task = await _task_or_404(session, task_id, lock=True)
+        if task.parent_task_id and await pending_validation_amendment(session, task.parent_task_id):
+            raise HTTPException(409, "review the pending parent validation amendment first")
         revisions = list((await session.scalars(
             select(PlanRevision).where(PlanRevision.task_id == task.id)
             .order_by(PlanRevision.revision)
@@ -2811,6 +2977,7 @@ def create_app(
         task.version += 1
         parent.status, parent.stage = TaskStatus.IN_PROGRESS, TaskStage.IMPLEMENTING
         parent.version += 1
+        note = payload.note.strip() if payload else ""
         session.add(Event(task=task, type="task.technical_replan.requested", payload={
             "previous_revision": current.revision,
             "superseded_revisions": superseded,
@@ -2820,6 +2987,7 @@ def create_app(
             "previous_status": previous_status.value,
             "previous_stage": previous_stage.value,
             "checkpoint": task.checkpoint_sha,
+            **({"note": note} if note else {}),
         }))
         await session.commit()
         return await _task_view(session, task)
@@ -2902,6 +3070,8 @@ def create_app(
             or task.approved_plan_revision is None
         ):
             raise HTTPException(409, "subtask has no reusable execution state")
+        if await pending_validation_amendment(session, task.parent_task_id):
+            raise HTTPException(409, "review the pending parent validation amendment first")
         pending_plan = await session.scalar(
             select(PlanRevision)
             .where(
@@ -3089,6 +3259,8 @@ def create_app(
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
         task = await _task_or_404(session, task_id, lock=True)
+        if task.parent_task_id and await pending_validation_amendment(session, task.parent_task_id):
+            raise HTTPException(409, "review the pending parent validation amendment first")
         if task.version != payload.version:
             raise HTTPException(409, "task changed; refresh before approving")
         plan = await session.scalar(
@@ -3106,6 +3278,12 @@ def create_app(
         )
         if payload.revision != latest_revision:
             raise HTTPException(409, "only the latest plan revision can be approved")
+        if AMENDMENT in plan.metadata_json:
+            await _decide_validation_amendment(session, task, plan, payload.accept)
+            await session.commit()
+            return await _task_view(session, task)
+        if not payload.accept:
+            raise HTTPException(409, "only a pending validation amendment can be rejected here")
         is_replan = plan.metadata_json.get("replan") is True and not plan.metadata_json.get("legacy_regeneration")
         items = plan.metadata_json.get("implementation_tasks") or []
         if is_replan and not items:
@@ -3267,7 +3445,7 @@ def _planning_instruction(task: Task, *, fresh_rework: bool = False) -> str:
 
 
 async def _replan_instruction(
-    session: AsyncSession, task: Task, children: list[Task]
+    session: AsyncSession, task: Task, children: list[Task], note: str,
 ) -> str:
     approved_plan = (
         await session.scalar(
@@ -3310,6 +3488,7 @@ async def _replan_instruction(
             f"{attempts} | validation failures: {failures} | context-limit events: "
             f"{context_limits}\n  goal: {child.goal}"
         )
+    user_guidance = f"\nUser guidance for this replan: {json.dumps(note, ensure_ascii=False)}\n" if note else ""
     return (
         f"Current approved plan:\n{current_plan}\n\n"
         "Replace the current subtask partition using this execution evidence:\n"
@@ -3317,6 +3496,7 @@ async def _replan_instruction(
         + "\nEach replacement task must be an independently verifiable outcome that "
         "fits one agent context. Do not create validation-only tasks. Keep tightly "
         "coupled work together. Use the smallest useful number of tasks.\n"
+        + user_guidance
         + _planning_instruction(task)
     )
 
@@ -3629,6 +3809,10 @@ async def _task_view(
         .order_by(PlanRevision.revision.desc())
         .limit(1)
     )
+    if plan and not plan.approved_at and AMENDMENT in plan.metadata_json:
+        plan = await session.scalar(select(PlanRevision).where(
+            PlanRevision.task_id == task.id, PlanRevision.revision == task.approved_plan_revision,
+        ))
     approved_plan = plan
     if task.parent_task_id and plan is not None and plan.revision != task.approved_plan_revision:
         approved_plan = await session.scalar(select(PlanRevision).where(
@@ -3683,6 +3867,27 @@ async def _task_view(
     }
     if not detail:
         return view
+    parent_id = task.parent_task_id or task.id
+    pending = await pending_validation_amendment(session, parent_id)
+    if pending and task.id not in {parent_id, pending.metadata_json[AMENDMENT]["child_id"]}:
+        pending = None
+    review = pending
+    if review is None:
+        history = select(PlanRevision).where(
+            PlanRevision.task_id == parent_id, PlanRevision.metadata_json[AMENDMENT].astext.is_not(None),
+            or_(PlanRevision.approved_at.is_not(None),
+                PlanRevision.metadata_json[AMENDMENT]["rejected_at"].astext.is_not(None)),
+        )
+        if task.parent_task_id:
+            history = history.where(PlanRevision.metadata_json[AMENDMENT]["child_id"].astext == task.id)
+        review = await session.scalar(history.order_by(PlanRevision.revision.desc()).limit(1))
+    if review:
+        proposal = review.metadata_json[AMENDMENT]
+        view["validation_amendment"] = {
+            "parent_id": parent_id, "revision": review.revision,
+            "status": "pending" if pending else "approved" if review.approved_at else "rejected",
+            **{key: proposal[key] for key in ("child_id", "base_revision", "reason", "changes")},
+        }
     all_children = (await session.scalars(select(Task).where(Task.parent_task_id == task.id))).all()
     view["delete_allowed"] = await _task_delete_blocker(session, task, list(all_children)) is None
     from .execution_telemetry import summarize_sessions
@@ -3833,16 +4038,16 @@ async def _task_view(
             .limit(200)
         )
     ).all()
+    attempt_metrics = {
+        event.payload.get("attempt"): event.payload for event in metric_events if event.task_id == task.id
+    }
+    attempt_calls: dict[str, list[dict]] = {}
+    for record in usage_records:
+        if record["task_id"] == task.id and isinstance(record.get("session_id"), str):
+            attempt_calls.setdefault(record["session_id"], []).append(record)
     view.update(
         attempts=[
-            {
-                "number": attempt.number,
-                "outcome": attempt.outcome,
-                "error_fingerprint": attempt.error_fingerprint,
-                "progress": attempt.progress,
-                "artifact_path": attempt.artifact_path,
-                "created_at": attempt.created_at.isoformat(),
-            }
+            _attempt_view(attempt, attempt_metrics.get(attempt.number, {}), attempt_calls.get(attempt.provider_session_id, []))
             for attempt in attempts
         ],
         validations=[
@@ -3874,6 +4079,28 @@ async def _task_view(
     return view
 
 
+def _attempt_view(attempt: Attempt, metrics: dict, calls: list[dict]) -> dict[str, Any]:
+    return {
+        "number": attempt.number,
+        "outcome": attempt.outcome,
+        "error_fingerprint": attempt.error_fingerprint,
+        "progress": attempt.progress,
+        "artifact_path": attempt.artifact_path,
+        "created_at": attempt.created_at.isoformat(),
+        "updated_at": attempt.updated_at.isoformat(),
+        "checkpoint_sha": attempt.checkpoint_sha,
+        "model_calls": metrics.get("model_calls", len(calls)),
+        "tool_calls": metrics.get("tool_calls"),
+        "output_tokens": metrics.get("generated_tokens", sum(call.get("output_tokens") or 0 for call in calls)),
+        "output_limits": [
+            {key: call.get(key) for key in (
+                "recorded_at", "model", "output_tokens", "max_output_tokens", "reasoning_only",
+            )}
+            for call in calls if call.get("stop_reason") == "length"
+        ],
+    }
+
+
 def _event_view(event: Event) -> dict[str, Any]:
     return {
         "sequence": event.sequence,
@@ -3883,6 +4110,16 @@ def _event_view(event: Event) -> dict[str, Any]:
         "payload": event.payload,
         "created_at": event.created_at.isoformat(),
     }
+
+
+async def _validation_or_404(session: AsyncSession, task_id: str, validation_id: int) -> ValidationRun:
+    await _task_or_404(session, task_id)
+    run = await session.scalar(select(ValidationRun).where(
+        ValidationRun.id == validation_id, ValidationRun.task_id == task_id,
+    ))
+    if run is None:
+        raise HTTPException(404, "Validation not found")
+    return run
 
 
 def _artifact_tail(path_value: str | None, root: Path, limit: int) -> str | None:

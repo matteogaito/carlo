@@ -336,7 +336,7 @@ class PiProvider:
     async def run(
         self, profile: AgentProfile, instruction: str, cwd: str, session_id: str,
         on_event: AgentEventHandler | None = None, *, max_tool_calls: int | None = None,
-        request_diagnostics: bool = False, retry: bool = False,
+        request_diagnostics: bool = False, retry: bool = False, continue_truncated: bool = True,
     ) -> AgentResult:
         job = _JobTelemetry(profile, session_id, retry=retry)
         policy_limit = profile.execution_policy.get("max_tool_calls")
@@ -353,7 +353,8 @@ class PiProvider:
         try:
             job.preflight()
             result = await self._run(profile, instruction, cwd, session_id, publish,
-                                     max_tool_calls=max_tool_calls, request_diagnostics=request_diagnostics)
+                                     max_tool_calls=max_tool_calls, request_diagnostics=request_diagnostics,
+                                     continue_truncated=continue_truncated)
         except BaseException as error:
             if on_event:
                 try:
@@ -375,6 +376,7 @@ class PiProvider:
         *,
         max_tool_calls: int | None = None,
         request_diagnostics: bool = False,
+        continue_truncated: bool = True,
     ) -> AgentResult:
         cwd = self._project_boundary(cwd)
         self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -494,7 +496,7 @@ class PiProvider:
             try:
                 output = _final_output(tuple(attempt_events))
             except (ContextLimitError, OutputLimitError) as error:
-                if retry:
+                if retry or (isinstance(error, OutputLimitError) and not continue_truncated):
                     raise
                 if isinstance(error, OutputLimitError):
                     prompt = (

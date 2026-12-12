@@ -125,6 +125,20 @@ class Planner:
         raise AssertionError("unreachable")
 
 
+class DeliveryArtifact(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    path: str = Field(min_length=1)
+    label: str = ""
+
+    @field_validator("path")
+    @classmethod
+    def relative_artifact(cls, value: str) -> str:
+        if value.startswith("/") or any(part in {"", ".", ".."} for part in value.split("/")):
+            raise ValueError("artifact path must be project-relative without traversal")
+        return value
+
+
 class DeliveryContract(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -132,8 +146,10 @@ class DeliveryContract(BaseModel):
     evidence: list[str] = Field(min_length=1)
     outputs: list[str] = Field(min_length=1)
     commands: list[str] = Field(min_length=1)
+    artifacts: list[DeliveryArtifact] = Field(default_factory=list)
+    integration_commands: list[str] = Field(default_factory=list)
 
-    @field_validator("evidence", "outputs", "commands")
+    @field_validator("evidence", "outputs", "commands", "integration_commands")
     @classmethod
     def nonblank_entries(cls, values: list[str]) -> list[str]:
         if any(not value.strip() for value in values):
@@ -148,8 +164,8 @@ def require_delivery(metadata: dict[str, Any]) -> DeliveryContract:
             "ask the user before proposing a ready plan; metadata.delivery is required"
         )
     delivery = DeliveryContract.model_validate(metadata["delivery"])
-    if set(delivery.commands) - set(metadata.get("validation_commands") or []):
-        raise ValueError("delivery commands must be included in final validation_commands")
+    if set([*delivery.commands, *delivery.integration_commands]) - set(metadata.get("validation_commands") or []):
+        raise ValueError("delivery and integration commands must be included in final validation_commands")
     return delivery
 
 
@@ -325,6 +341,8 @@ def planning_instruction(request: PlanningRequest, *, fresh_rework: bool = False
                 "evidence": ["project Markdown path/section or explicit Discovery user decision"],
                 "outputs": ["exact artifact or delivered checkout path"],
                 "commands": ["verified production and artifact-check commands, also in validation_commands"],
+                "artifacts": [{"path": "project-relative packaged file for Download, e.g. dist/App.zip", "label": "Human-readable artifact name"}],
+                "integration_commands": ["exact integration checks, also in validation_commands and runnable manually through project Actions"],
             },
             "title": "short implementation title",
             "description": "concise description of the approved approach",

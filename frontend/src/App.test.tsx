@@ -25,8 +25,52 @@ import {
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
   vi.useRealTimers()
   window.history.replaceState({}, '', '/')
+})
+
+it('shows version metadata and opens the changelog timeline from the footer', async () => {
+  vi.stubEnv('VITE_CARLO_BUILD_NUMBER', '4')
+  vi.stubEnv('VITE_CARLO_BUILD_REVISION', '1c9e92e11a00')
+  vi.stubEnv('VITE_CARLO_BUILD_TIME', '2026-12-07T08:00:00Z')
+  vi.stubEnv('VITE_CARLO_BUILD_DIRTY', '1')
+  render(<App api={api} />)
+
+  const footer = await screen.findByRole('contentinfo', { name: 'Version information' })
+  const versionButton = within(footer).getByRole('button', { name: /^CARLO \d+\.\d+\.\d+/ })
+  expect(within(footer).getByText('Build #4')).toBeTruthy()
+  expect(within(footer).getByText('1c9e92e11a00')).toBeTruthy()
+  expect(within(footer).getByText('Uncommitted changes')).toBeTruthy()
+  expect(footer.querySelector('time')?.dateTime).toBe('2026-12-07T08:00:00Z')
+
+  await userEvent.click(versionButton)
+  const dialog = screen.getByRole('dialog', { name: 'Version history' })
+  const builds = within(dialog).getAllByRole('heading', { level: 4 }).map(heading => heading.textContent)
+  expect(builds.indexOf('Build #4')).toBeLessThan(builds.indexOf('Build #3'))
+  expect(within(dialog).getByText(/isolated Compose stacks/)).toBeTruthy()
+  await userEvent.click(within(dialog).getByRole('button', { name: 'Close' }))
+  expect(screen.queryByRole('dialog', { name: 'Version history' })).toBeNull()
+  expect(document.activeElement).toBe(versionButton)
+})
+
+it('distinguishes per-response output limits from the total for an attempt', async () => {
+  const stopped: Task = { ...task, attempts: [{
+    number: 12, outcome: 'output_limit_reached', error_fingerprint: null, progress: {},
+    artifact_path: null, created_at: '2026-12-07T08:21:32Z',
+    model_calls: 126, tool_calls: 127, output_tokens: 235989,
+    output_limits: [{
+      recorded_at: '2026-12-07T10:09:08Z', model: 'Inkling',
+      output_tokens: 65536, max_output_tokens: 65536, reasoning_only: true,
+    }],
+  }] }
+  render(<App api={{ ...api, listTasks: async () => [stopped], getTask: async () => stopped }} />)
+  await userEvent.click(await screen.findByRole('button', { name: /CAR-1.*Login flow/i }))
+  const label = screen.getByText('Truncated responses: 1', { exact: false })
+  await userEvent.click(label.closest('summary')!)
+  expect(screen.getByText(/126 model calls.*127 tool calls.*235,989 output tokens/)).toBeTruthy()
+  expect(screen.getByText(/65,536 \/ 65,536 output tokens in one response/)).toBeTruthy()
+  expect(screen.getByText(/Reasoning only/)).toBeTruthy()
 })
 
 it('shows new model cost coverage and refreshes parent totals after child responses', async () => {
@@ -116,6 +160,8 @@ const task: Task = {
 }
 
 const api: Api = {
+  importDownload: async () => [],
+  listDownloads: async () => ({ items: [], next_before: null }),
   me: async () => ({ username: 'admin', role: 'admin' }),
   login: async () => ({ username: 'admin', role: 'admin' }),
   logout: async () => undefined,
@@ -134,6 +180,7 @@ const api: Api = {
   applyDiscoveryFix: async () => { throw new Error('unused') },
   getTask: async () => task,
   getValidationLog: async () => ({ content: 'Full validation output', tail_bytes: 64000 }),
+  getValidationReport: async () => ({ cases: [], screenshots: [], errors: [] }),
   deleteTask: async () => undefined,
   createProject: async () => { throw new Error('unused') },
   createTask: async () => { throw new Error('unused') },
@@ -310,6 +357,7 @@ describe('CARLO board', () => {
     ['escalation.failed', { error: 'Advisor plan invalid: changes includes read-only file Sources/Database.swift' }],
     ['execution.budget_exceeded', { reason: 'Tool call budget exceeded: 80 calls allowed' }],
     ['execution.retry_limit_reached', { reason: 'Advisor consultation limit reached (2/2); no further Advisor review was requested.' }],
+    ['context_pack.replan_required', { reason: 'Work instructions exceed the context budget' }],
   ])('shows the specific %s reason when the final execution failure has only an outcome', async (type, payload) => {
     window.history.replaceState({}, '', '/?task=CAR-1')
     const reason = 'error' in payload ? payload.error : payload.reason
@@ -326,6 +374,33 @@ describe('CARLO board', () => {
     expect(within(failure).queryByText('Old unrelated planning failure')).toBeNull()
     const activity = screen.getByRole('heading', { name: 'Activity' }).parentElement!
     expect(within(activity).getByText(reason!)).toBeTruthy()
+  })
+
+  it('explains a child watchdog interruption from the parent and shows the interrupted command', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-1')
+    const stamp = '2026-12-06T15:11:22Z'
+    const at = (sequence: number, type: string, payload: Record<string, unknown>, created_at = stamp) => ({
+      sequence, type, payload, created_at, task_id: 'CAR-2', discovery_id: null,
+    })
+    const parent: Task = { ...task, status: 'FAILED', stage: 'blocked', validations: [], events: [
+      { ...at(10, 'subtasks.blocked', { child: 'CAR-2' }), task_id: 'CAR-1' },
+    ] }
+    const command = 'python -m pytest -q tests/test_ios_client_end_to_end.py 2>&1 | tail -30'
+    const child: Task = { ...task, id: 'CAR-2', parent_task_id: 'CAR-1', status: 'FAILED', stage: 'blocked', validations: [], events: [
+      at(9, 'execution.failed', { outcome: 'failed' }),
+      at(8, 'execution.interrupted', { error: 'Pi produced no events for 600s', interruption: 3, limit: 3 }),
+      at(7, 'execution.command_interrupted', { command }),
+      at(6, 'execution.interrupted', { error: 'Earlier interruption' }, '2026-12-06T14:58:12Z'),
+      at(5, 'execution.command_interrupted', { command: 'Previous test command' }, '2026-12-06T14:58:12Z'),
+    ] }
+    render(<App api={{ ...api, getTask: async id => id === 'CAR-1' ? parent : child }} />)
+
+    const failure = await screen.findByRole('region', { name: 'Last failure' })
+    await userEvent.click(within(failure).getByRole('button', { name: 'Open blocked subtask CAR-2' }))
+    expect(await within(failure).findByText('Pi produced no events for 600s')).toBeTruthy()
+    expect(within(failure).getByText('Interruption 3 of 3')).toBeTruthy()
+    expect(within(failure).getByText(command)).toBeTruthy()
+    expect(within(failure).queryByText('Previous test command')).toBeNull()
   })
 
   it.each([true, false])('shows the failed check prominently even with events available: %s', async (withEvents) => {
@@ -381,7 +456,7 @@ describe('CARLO board', () => {
 
     const failure = await screen.findByRole('region', { name: 'Last failure' })
     expect(within(failure).queryByText('Previous execution error')).toBeNull()
-    expect(within(failure).getByText('failed', { exact: true })).toBeTruthy()
+    expect(within(failure).getByText('CARLO did not record a specific reason for this failure.')).toBeTruthy()
   })
 
   it('shows durable scope warnings on the parent with their originating child', async () => {
@@ -396,6 +471,29 @@ describe('CARLO board', () => {
     expect(screen.getByText('Core/Engine.swift')).toBeTruthy()
     expect(screen.getByText(/CAR-2.*attempt 1/)).toBeTruthy()
   })
+
+  it('shows the Advisor diagnosis on the child and requires a decision on the parent', async () => {
+    window.history.replaceState({}, '', '/?task=CAR-2')
+    const amendment = {
+      parent_id: 'CAR-1', child_id: 'CAR-2', base_revision: 1, revision: 2, status: 'pending' as const,
+      reason: 'The simulator ID is missing from the environment.',
+      changes: [{ before: 'test -n "$SIMULATOR"', after: 'make test-ios' }],
+    }
+    const parent: Task = { ...task, stage: 'blocked', validation_amendment: amendment,
+      plan: { ...task.plan!, revision: 2, approved_at: null } }
+    const child: Task = { ...task, id: 'CAR-2', stage: 'blocked', parent_task_id: parent.id,
+      validation_amendment: amendment }
+    const approvePlan = vi.fn(async () => parent)
+    render(<App api={{ ...api, getTask: async id => id === child.id ? child : parent, approvePlan }} />)
+    expect(await screen.findByText(amendment.reason)).toBeTruthy()
+    expect(screen.getByText(amendment.changes[0].before)).toBeTruthy()
+    expect(screen.getByText(amendment.changes[0].after)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Approve and resume validation' })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'Review on the parent task' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Approve and resume validation' }))
+    expect(approvePlan).toHaveBeenCalledWith(parent.id, 2, parent.version)
+  })
+
   it('places Project immediately after Board and opens the file browser', async () => {
     render(<App api={api} />)
     const navigation = await screen.findByRole('navigation', { name: 'Main views' })
@@ -462,18 +560,63 @@ describe('CARLO board', () => {
     expect(screen.getByRole('button', { name: 'Goals → Execution tasks' })).toBeTruthy()
   })
 
-  it('replans eligible aggregate tasks from the detail action bar', async () => {
-    const parent = { ...task, status: 'READY' as const, stage: 'queued', subtask_count: 2, replan_allowed: true }
+  it('confirms a parent replan and allows a blank note', async () => {
+    const parent = { ...task, status: 'READY' as const, stage: 'queued', subtask_count: 2, replan_allowed: true, validations: [] }
     const replanTask = vi.fn(async () => ({ ...parent, status: 'NOT_READY' as const, stage: 'planning', replan_allowed: false }))
     render(<App api={{ ...api, listTasks: async () => [parent], getTask: async () => parent, replanTask }} />)
 
     await userEvent.click(await screen.findByRole('button', { name: 'Execution tasks → Goals' }))
     await userEvent.click(await screen.findByRole('button', { name: /CAR-1.*Login flow/i }))
+    const actions = screen.getByRole('navigation', { name: 'Task actions' })
+    expect(within(actions).getByRole('link', { name: 'Open test reports in a new tab' })).toBeTruthy()
+    await userEvent.click(within(actions).getByRole('button', { name: 'Replan subtasks' }))
+    let dialog = screen.getByRole('dialog', { name: 'Replan subtasks' })
+    expect(replanTask).not.toHaveBeenCalled()
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('dialog', { name: 'Replan subtasks' })).toBeNull()
+    expect(replanTask).not.toHaveBeenCalled()
+
     await userEvent.click(screen.getByRole('button', { name: 'Replan subtasks' }))
-    expect(replanTask).toHaveBeenCalledWith('CAR-1')
+    dialog = screen.getByRole('dialog', { name: 'Replan subtasks' })
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Start replan' }))
+    expect(replanTask).toHaveBeenCalledWith('CAR-1', undefined)
   })
 
-  it('offers technical replan on an active child task', async () => {
+  it('opens test reports by day and only loads evidence for the selected run', async () => {
+    window.history.replaceState({}, '', '/?view=test-report&task=CAR-1')
+    const checked: Task = { ...task, validations: [
+      { ...task.validations![0], id: 8, attempt: 2, command: 'pytest -q', created_at: '2026-12-07T10:00:00Z' },
+      { ...task.validations![0], id: 4, attempt: 1, command: 'xcodebuild test', created_at: '2026-12-06T10:00:00Z' },
+    ] }
+    const getValidationReport = vi.fn(async () => ({
+      cases: [{ name: 'test_retry', status: 'failure', duration: '0.5', detail: 'Retry duplicated' }],
+      screenshots: [{ file: '01 Before retry.png', name: 'Before retry', test: null }],
+      errors: [],
+    }))
+    const listTasks = vi.fn(async () => [checked])
+    render(<App api={{ ...api, listTasks, getTask: async () => checked, getValidationReport }} />)
+    const report = await screen.findByRole('region', { name: 'Test reports' })
+    expect(screen.getByRole('heading', { name: 'Test reports', level: 1 })).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Back to CAR-1' }).getAttribute('href')).toBe('/?task=CAR-1')
+    expect(screen.queryByRole('navigation', { name: 'Main views' })).toBeNull()
+    expect(listTasks).not.toHaveBeenCalled()
+    const day = within(report).getByText('December 7, 2026').closest('details')!
+    const olderDay = within(report).getByText('December 6, 2026').closest('details')!
+    expect(day.open).toBe(true)
+    expect(olderDay.open).toBe(false)
+    const run = within(day).getByText('pytest -q').closest('details')!
+    expect(run.open).toBe(true)
+    expect(await within(run).findByText('test_retry')).toBeTruthy()
+    expect(within(run).getByText('Retry duplicated')).toBeTruthy()
+    expect(within(run).getByRole('img', { name: 'Before retry' }).getAttribute('src'))
+      .toBe('/api/tasks/CAR-1/validations/8/report/screenshots/01%20Before%20retry.png')
+    expect(getValidationReport).toHaveBeenCalledExactlyOnceWith('CAR-1', 8)
+    await userEvent.click(olderDay.querySelector('summary')!)
+    await userEvent.click(within(olderDay).getByText('xcodebuild test').closest('summary')!)
+    await waitFor(() => expect(getValidationReport).toHaveBeenLastCalledWith('CAR-1', 4))
+  })
+
+  it('sends a note only after confirming the technical replan', async () => {
     const child: Task = {
       ...task, id: 'CAR-2', parent_task_id: 'CAR-1', status: 'IN_PROGRESS', stage: 'blocked',
       approved_plan_revision: 2, technical_replan_allowed: true,
@@ -488,7 +631,13 @@ describe('CARLO board', () => {
 
     await userEvent.click(await screen.findByRole('button', { name: /CAR-2.*Login flow/i }))
     await userEvent.click(screen.getByRole('button', { name: 'Replan technical plan' }))
-    expect(replanTechnicalTask).toHaveBeenCalledWith('CAR-2')
+    const dialog = screen.getByRole('dialog', { name: 'Replan technical plan' })
+    expect(replanTechnicalTask).not.toHaveBeenCalled()
+    const note = 'Split the remaining cases.\nRun the retry test first.'
+    fireEvent.change(within(dialog).getByRole('textbox', { name: 'Instructions for the planner (optional)' }), { target: { value: note } })
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Start replan' }))
+    expect(replanTechnicalTask).toHaveBeenCalledWith('CAR-2', note)
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 
   it('labels replan approval as replacing subtasks', async () => {
@@ -542,18 +691,21 @@ describe('CARLO board', () => {
       expect(await screen.findByRole('heading', { name })).toBeTruthy()
     }
     await userEvent.click(screen.getByRole('button', { name: /CAR-1.*Login flow/i }))
-    expect(await screen.findByRole('heading', { name: 'Validation' })).toBeTruthy()
-    expect(screen.getByText('pytest -q')).toBeTruthy()
-    expect(screen.getByText('2 failed')).toBeTruthy()
+    const actions = await screen.findByRole('navigation', { name: 'Task actions' })
+    const report = within(actions).getByRole('link', { name: 'Open test reports in a new tab' })
+    expect(report.getAttribute('href')).toBe('/?view=test-report&task=CAR-1')
+    expect(report.getAttribute('target')).toBe('_blank')
+    expect(screen.queryByRole('region', { name: 'Test reports' })).toBeNull()
   })
 
-  it('offers parent deletion in Actions only when the server allows it', async () => {
+  it('offers parent deletion in the task action bar with confirmation', async () => {
     const deletable = { ...task, status: 'READY' as const, stage: 'queued', delete_allowed: true }
     const deleteTask = vi.fn(async () => undefined)
     render(<App api={{ ...api, listTasks: async () => [deletable], getTask: async () => deletable, deleteTask }} />)
     await userEvent.click(await screen.findByRole('button', { name: /CAR-1.*Login flow/i }))
-    await userEvent.click(screen.getByText('Actions', { selector: 'summary' }))
-    await userEvent.click(screen.getByRole('button', { name: 'Delete parent Task' }))
+    const actions = screen.getByRole('navigation', { name: 'Task actions' })
+    await userEvent.click(within(actions).getByRole('button', { name: 'Delete parent Task' }))
+    expect(deleteTask).not.toHaveBeenCalled()
     await userEvent.click(screen.getByRole('button', { name: 'Confirm delete' }))
     await waitFor(() => expect(deleteTask).toHaveBeenCalledWith('CAR-1'))
   })

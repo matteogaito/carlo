@@ -124,6 +124,15 @@ def model_usage_event(profile, session_id: str, event: dict) -> dict | None:
     cost_source = "provider" if reported is not None else "catalog" if amount is not None else None
     if model and model.billing_mode == "subscription":
         pricing, amount, cost_source = None, None, "subscription"
+    output_evidence = {}
+    if message.get("stopReason") == "length":
+        parts = message.get("content") or []
+        output_evidence = {
+            "max_output_tokens": model.max_tokens if model else None,
+            "reasoning_only": bool(parts) and all(
+                isinstance(part, dict) and part.get("type") == "thinking" for part in parts
+            ),
+        }
     return {"type": "model.usage", "payload": {
         "usage_key": f"{session_id}:{call_id}", "session_id": session_id,
         "response_id": response_id, "profile": profile.name,
@@ -135,6 +144,7 @@ def model_usage_event(profile, session_id: str, event: dict) -> dict | None:
         "cost_source": cost_source,
         "pricing": pricing, "pricing_source": model.pricing_source if model else None,
         "stop_reason": message.get("stopReason"),
+        **output_evidence,
         "recorded_at": datetime.now(UTC).isoformat(),
     }}
 

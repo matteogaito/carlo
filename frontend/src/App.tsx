@@ -1,6 +1,7 @@
 import { t, tr, p, number as formatNumber, stateLabel, useLocale, getLocale, LanguageSelector } from './i18n'
 import { Component, FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
+import { BuildFooter } from './BuildFooter'
 
 import {
   AuthenticationRequired,
@@ -12,6 +13,7 @@ import {
   type Project,
   type Task,
   type TaskStatus,
+  type TestReport,
   type User,
 } from './api'
 import { ActionsView } from './ActionsView'
@@ -19,6 +21,7 @@ import { DiscoveriesView } from './DiscoveriesView'
 import { SettingsView } from './SettingsView'
 import { profileLabel } from './agentProfiles'
 import { ProjectView } from './ProjectView'
+import { DownloadsView } from './DownloadsView'
 import './styles.css'
 
 const getColumns = (): { status: TaskStatus; label: string; code: string }[] => [
@@ -59,6 +62,9 @@ function readText(file: File): Promise<string> {
 
 export function App({ api = httpApi }: { api?: Api }) {
   useLocale()
+  const [route] = useState(() => new URLSearchParams(window.location.search))
+  const linkedTaskId = route.get('task')
+  const reportView = route.get('view') === 'test-report'
   const [user, setUser] = useState<User | null>()
   const [projects, setProjects] = useState<Project[]>([])
   const [tasks, setTasks] = useState<Task[]>([])
@@ -68,7 +74,7 @@ export function App({ api = httpApi }: { api?: Api }) {
   selectedRef.current = selected
   const [connected, setConnected] = useState(false)
   const [error, setError] = useState('')
-  const [view, setView] = useState<'board' | 'project' | 'discoveries' | 'actions' | 'settings'>('board')
+  const [view, setView] = useState<'board' | 'project' | 'discoveries' | 'actions' | 'downloads' | 'settings'>(() => route.get('view') === 'downloads' ? 'downloads' : 'board')
   const [openDiscoveryId, setOpenDiscoveryId] = useState<number | null>(null)
   const [boardLevel, setBoardLevel] = useState<'execution' | 'goals'>('execution')
   const [lastEvent, setLastEvent] = useState<Event | null>(null)
@@ -123,6 +129,23 @@ export function App({ api = httpApi }: { api?: Api }) {
       if (cause instanceof AuthenticationRequired) setUser(null)
       else setError(cause instanceof Error ? cause.message : String(cause))
     }
+    if (reportView) {
+      const closeEvents = api.events(
+        event => {
+          if (linkedTaskId && event.task_id === linkedTaskId && event.type.startsWith('validation.')) {
+            void api.getTask(linkedTaskId).then(item => {
+              if (active) setSelected(item)
+            }).catch(report)
+          }
+        },
+        () => {},
+        () => setUser(null),
+      )
+      return () => {
+        active = false
+        closeEvents()
+      }
+    }
     void refresh()
     const closeEvents = api.events(
       (event) => {
@@ -157,7 +180,7 @@ export function App({ api = httpApi }: { api?: Api }) {
       if (discoveryRefreshTimer) window.clearTimeout(discoveryRefreshTimer)
       closeEvents()
     }
-  }, [api, refresh, user])
+  }, [api, refresh, user, reportView, linkedTaskId])
 
   const active = useMemo(() => tasks.find((task) => task.status === 'IN_PROGRESS' && !task.superseded_at), [tasks])
   const workingDiscovery = useMemo(
@@ -203,8 +226,8 @@ export function App({ api = httpApi }: { api?: Api }) {
         setUser(null)
         return
       }
-      setError(cause instanceof Error ? cause.message : t("app.action_failed"))
       await refresh()
+      setError(cause instanceof Error ? cause.message : t("app.action_failed"))
     }
   }
 
@@ -217,15 +240,15 @@ export function App({ api = httpApi }: { api?: Api }) {
     try {
       setSelected(await api.getTask(taskId))
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t("app.could_not_open_task"))
+      if (cause instanceof AuthenticationRequired) setUser(null)
+      else setError(cause instanceof Error ? cause.message : t("app.could_not_open_task"))
     }
   }
 
   useEffect(() => {
     if (!user) return
-    const taskId = new URLSearchParams(window.location.search).get('task')
-    if (taskId) void openTask(taskId)
-  }, [user])
+    if (linkedTaskId && route.get('view') !== 'downloads') void openTask(linkedTaskId)
+  }, [user, linkedTaskId, route])
 
   async function openReworkChat(taskId: string) {
     try {
@@ -244,6 +267,13 @@ export function App({ api = httpApi }: { api?: Api }) {
 
   if (user === null) {
     return <LoginForm api={api} authenticated={setUser} />
+  }
+
+  if (reportView) {
+    return <div className="shell">
+      <ErrorBoundary><TestReportPage taskId={linkedTaskId} task={selected} api={api} error={error} /></ErrorBoundary>
+      <BuildFooter />
+    </div>
   }
 
   async function signOut() {
@@ -267,6 +297,7 @@ export function App({ api = httpApi }: { api?: Api }) {
           <button className={view === 'project' ? 'active' : ''} onClick={() => { setView('project'); setSelected(null) }}>{t("app.project")}</button>
           <button className={view === 'discoveries' ? 'active' : ''} onClick={() => { setView('discoveries'); setSelected(null) }}>{t("app.discoveries")}</button>
           <button className={view === 'actions' ? 'active' : ''} onClick={() => { setView('actions'); setSelected(null) }}>{t("app.actions")}</button>
+          <button className={view === 'downloads' ? 'active' : ''} onClick={() => { setView('downloads'); setSelected(null) }}>{t('downloads.title')}</button>
           <button className={view === 'settings' ? 'active' : ''} onClick={() => { setView('settings'); setSelected(null) }}>{t("app.settings")}</button>
         </nav>
         <div className="runtime-state">
@@ -358,8 +389,9 @@ export function App({ api = httpApi }: { api?: Api }) {
             loadValidationLog={id => api.getValidationLog(selected.id, id)}
             close={() => setSelected(null)}
             startPlanning={() => void act(() => api.startPlanning(selected.id))}
-            replan={() => void act(() => api.replanTask(selected.id))}
-            replanTechnical={() => void act(() => api.replanTechnicalTask(selected.id))}
+            replan={(kind, note) => act(() => kind === 'technical'
+              ? api.replanTechnicalTask(selected.id, note)
+              : api.replanTask(selected.id, note))}
             rework={() => void act(() => api.reworkTask(selected.id))}
             reworkChat={() => void openReworkChat(selected.id)}
             retry={() => void act(() => api.retrySubtask(selected.id))}
@@ -368,16 +400,23 @@ export function App({ api = httpApi }: { api?: Api }) {
             resume={() => void act(() => api.resumeTask(selected.id))}
             deleteTask={() => void api.deleteTask(selected.id).then(() => { setSelected(null); return refresh() }).catch((cause) => setError(String(cause)))}
             onOpenParent={() => selected.parent_task_id && void openTask(selected.parent_task_id)}
-            approve={() => selected.plan && void act(() =>
-              api.approvePlan(selected.id, selected.plan!.revision, selected.version)
+            onOpenTask={id => void openTask(id)}
+            approve={() => {
+              const revision = selected.validation_amendment?.status === 'pending'
+                ? selected.validation_amendment.revision : selected.plan?.revision
+              if (revision !== undefined) void act(() => api.approvePlan(selected.id, revision, selected.version))
+            }}
+            rejectValidationAmendment={() => selected.validation_amendment && void act(() =>
+              api.approvePlan(selected.id, selected.validation_amendment!.revision, selected.version, false)
             )}
             answerPlanning={(answer) => void act(() => api.answerPlanning(selected.id, answer))}
             width={detailWidth}
             resize={setDetailWidth}
           />
         )}
-      </main> : view === 'project' ? <ProjectView api={api} projects={projects} /> : view === 'discoveries' ? <DiscoveriesView api={api} projects={projects} event={lastEvent} connected={connected} setError={setError} openDiscoveryId={openDiscoveryId} onOpenedDiscovery={() => setOpenDiscoveryId(null)} /> : view === 'actions' ? <ActionsView api={api} projects={projects} event={lastEvent} setError={setError} /> : <SettingsView api={api} event={lastEvent} setError={setError} />}
+      </main> : view === 'project' ? <ProjectView api={api} projects={projects} /> : view === 'discoveries' ? <DiscoveriesView api={api} projects={projects} event={lastEvent} connected={connected} setError={setError} openDiscoveryId={openDiscoveryId} onOpenedDiscovery={() => setOpenDiscoveryId(null)} /> : view === 'actions' ? <ActionsView api={api} projects={projects} event={lastEvent} setError={setError} /> : view === 'downloads' ? <DownloadsView api={api} projects={projects} tasks={tasks} event={lastEvent} /> : <SettingsView api={api} event={lastEvent} setError={setError} />}
       </ErrorBoundary>
+      <BuildFooter />
     </div>
   )
 }
@@ -542,13 +581,14 @@ function CreateStrip({ api, projects, refresh, setError, onTaskCreated, children
   )
 }
 
-function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, replanTechnical, rework, reworkChat, retry, stop, hold, resume, deleteTask, onOpenParent, approve, answerPlanning, width, resize }: {
+type ReplanKind = 'subtasks' | 'technical'
+
+function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rework, reworkChat, retry, stop, hold, resume, deleteTask, onOpenParent, onOpenTask, approve, rejectValidationAmendment, answerPlanning, width, resize }: {
   task: Task
   loadValidationLog: (id: number) => Promise<{ content: string; tail_bytes: number }>
   close: () => void
   startPlanning: () => void
-  replan: () => void
-  replanTechnical: () => void
+  replan: (kind: ReplanKind, note?: string) => Promise<void>
   rework: () => void
   reworkChat: () => void
   retry: () => void
@@ -557,7 +597,9 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rep
   resume: () => void
   deleteTask: () => void
   onOpenParent: () => void
+  onOpenTask: (id: string) => void
   approve: () => void
+  rejectValidationAmendment: () => void
   answerPlanning: (answer: string) => void
   width: number
   resize: (width: number) => void
@@ -571,7 +613,13 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rep
   )
   const [resizing, setResizing] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
-  useEffect(() => setConfirmDelete(false), [task.id])
+  const [replanKind, setReplanKind] = useState<ReplanKind | null>(null)
+  const [replanPending, setReplanPending] = useState(false)
+  const validationApprovalPending = task.validation_amendment?.status === 'pending'
+  useEffect(() => {
+    setConfirmDelete(false)
+    setReplanKind(null)
+  }, [task.id])
   const [clock, setClock] = useState(Date.now())
   const technicalStart = (task.events || []).find((event) => event.type === 'planning.technical.started')
   const technicalFinished = (task.events || []).some((event) =>
@@ -595,14 +643,13 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rep
   const loadedPackages = Object.keys(task.loaded_packages || {}).length
     ? Object.keys(task.loaded_packages || {})
     : legacyResources
-  const executionStart = task.events?.find(event => event.type === 'execution.started')
+  const executionStart = task.events?.find(event => ['execution.started', 'task.retry.started', 'task.rework.started'].includes(event.type))
   const latestAttempt = task.attempts?.[0]
   const failureSince = Math.max(Date.parse(executionStart?.created_at || '') || 0, Date.parse(latestAttempt?.created_at || '') || 0)
-  const failures = (task.events || []).filter(event => event.sequence > (executionStart?.sequence || 0)
-    && Date.parse(event.created_at) >= failureSince
-    && (event.type.endsWith('failed') || event.type.endsWith('budget_exceeded')
-      || event.type === 'execution.blocked' || event.type === 'execution.retry_limit_reached'))
-  const lastFailure = failures.find(event => eventFailureReason(event)) || failures[0]
+  const currentEvents = (task.events || []).filter(event => event.sequence > (executionStart?.sequence || 0)
+    && Date.parse(event.created_at) >= failureSince)
+  const lastFailure = currentEvents.find(event => isFailureEvent(event) && eventFailureReason(event))
+  const blockedChild = currentEvents.find(event => event.type === 'subtasks.blocked')?.payload.child
   const failedValidations = (task.validations || []).filter(validation => validation.exit_code !== null
     && validation.exit_code !== 0 && Date.parse(validation.created_at) >= failureSince)
   return (
@@ -640,26 +687,64 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rep
           <button className="close" onClick={close} aria-label={t("app.close_task_detail")}>{t("app.message")}</button>
         </header>
         <p className="detail-stage">{stateLabel(task.status)} · {stateLabel(task.stage)}</p>
-        <details className="task-action-menu"><summary>{t("app.actions")}</summary><nav className="task-actions" aria-label={t("app.task_actions")}>
+        <nav className="task-actions" aria-label={t("app.task_actions")}>
+          <a className="task-suite-link" href={`/?view=test-report&task=${encodeURIComponent(task.id)}`}
+            target="_blank" rel="noopener" aria-label={t('app.open_test_report')}>
+            {t('app.test_suite')} <span aria-hidden="true">↗</span>
+          </a>
+          {!task.parent_task_id && <a href={`/?view=downloads&task=${encodeURIComponent(task.id)}`}>{t('downloads.title')}</a>}
           {task.stage === 'created' && <button onClick={startPlanning}>{t("app.build_brief_plan")}</button>}
           {task.stage === 'awaiting_approval' && task.plan && <button onClick={approve}>{task.plan.metadata.replan ? t("app.approve_replan_replace_subtasks") : t("app.approve_plan_ready")}</button>}
-          {task.replan_allowed && <button onClick={replan}>{t("app.replan_subtasks")}</button>}
-          {task.technical_replan_allowed &&
-            <button onClick={replanTechnical} title={t("app.stop_this_attempt_archive_unverified_changes_and_replan")}>{t("app.replan_technical_plan")}</button>}
-          {task.status === 'IN_PROGRESS' && task.stage === 'blocked' && Boolean(task.plan?.metadata.amendment) && <button onClick={approve}>{t("app.approve_amendment")}</button>}
+          {task.replan_allowed && <button disabled={replanPending} onClick={() => setReplanKind('subtasks')}>{t("app.replan_subtasks")}</button>}
+          {task.technical_replan_allowed && !validationApprovalPending &&
+            <button disabled={replanPending} onClick={() => setReplanKind('technical')}>{t("app.replan_technical_plan")}</button>}
+          {!validationApprovalPending && task.status === 'IN_PROGRESS' && task.stage === 'blocked' && Boolean(task.plan?.metadata.amendment) && <button onClick={approve}>{t("app.approve_amendment")}</button>}
           {task.status === 'IN_PROGRESS' && task.stage !== 'blocked' && <button className="danger" onClick={stop}>{t("app.stop_ready")}</button>}
           {task.status === 'IN_PROGRESS' && task.stage !== 'blocked' && !task.parent_task_id && <button onClick={hold}>{t("app.put_in_not_ready")}</button>}
           {task.status === 'FAILED' && !task.parent_task_id && <button onClick={hold}>{t("app.put_in_not_ready")}</button>}
           {task.status === 'READY' && (Boolean(task.subtask_count) || Boolean(task.parent_task_id && task.approved_plan_revision)) && <button onClick={resume}>{t("app.resume_execution")}</button>}
-          {(task.status === 'FAILED' || (task.status === 'IN_PROGRESS' && task.stage === 'blocked')) && task.parent_task_id && task.approved_plan_revision
+          {!validationApprovalPending && (task.status === 'FAILED' || (task.status === 'IN_PROGRESS' && task.stage === 'blocked')) && task.parent_task_id && task.approved_plan_revision
             ? <button onClick={retry}>{t("app.retry_subtask")}</button>
             : task.status === 'FAILED' && <button onClick={rework}>{t("app.rework_from_original_request")}</button>}
           {(task.status === 'FAILED' || (task.status === 'IN_PROGRESS' && task.stage === 'blocked')) && <button onClick={reworkChat}>{t("app.discuti_e_correggi")}</button>}
           {task.delete_allowed && (confirmDelete
             ? <div className="task-delete-confirm"><p>{t("app.eliminare_questo_task_padre_e_tutti_i_suoi")}</p><button onClick={() => setConfirmDelete(false)}>{t("app.cancel")}</button><button className="danger" onClick={deleteTask}>{t("app.confirm_delete")}</button></div>
             : <button className="danger" onClick={() => setConfirmDelete(true)}>{t("app.delete_parent_task")}</button>)}
-        </nav></details>
+        </nav>
       </div>
+      {task.validation_amendment && <section className="git-evidence validation-amendment">
+        <details open={validationApprovalPending || undefined}>
+          <summary>{t(validationApprovalPending ? 'app.advisor_validation_review'
+            : task.validation_amendment.status === 'approved' ? 'app.advisor_validation_approved' : 'app.advisor_validation_rejected')}</summary>
+          <p>{t(validationApprovalPending ? 'app.advisor_validation_origin' : 'app.advisor_validation_history', {
+            child: task.validation_amendment.child_id, parent: task.validation_amendment.parent_id,
+            before: task.validation_amendment.base_revision, after: task.validation_amendment.revision,
+          })}</p>
+          <p>{task.validation_amendment.reason}</p>
+          {task.validation_amendment.changes.map(({ before, after }) => <dl key={before}>
+            <dt>{t('app.advisor_command_before')}</dt><dd><code>{before}</code></dd>
+            <dt>{t('app.advisor_command_after')}</dt><dd><code>{after}</code></dd>
+          </dl>)}
+          {validationApprovalPending && <div className="task-actions">
+            {task.id === task.validation_amendment.parent_id ? <>
+              <button className="primary" onClick={approve}>{t('app.advisor_approve_validation')}</button>
+              <button onClick={rejectValidationAmendment}>{t('app.advisor_reject_validation')}</button>
+            </> : <button onClick={onOpenParent}>{t('app.advisor_open_parent_validation')}</button>}
+          </div>}
+        </details>
+      </section>}
+      {replanKind && <ReplanDialog kind={replanKind} taskId={task.id} close={() => setReplanKind(null)} confirm={note => {
+        setReplanPending(true)
+        void replan(replanKind, note).finally(() => setReplanPending(false))
+      }} />}
+      {(task.status === 'FAILED' || task.stage === 'blocked') && (lastFailure || failedValidations.length > 0 || !task.planning_question) && <section className="task-failure" aria-label={t("app.last_failure")}>
+        <h3>{t("app.last_failure")}</h3>
+        {failedValidations.map(validation => <ValidationEvidence key={validation.id || validation.created_at}
+          validation={validation} attempt={validation.attempt ?? latestAttempt?.number} failed loadLog={loadValidationLog} />)}
+        {lastFailure && <FailureEvidence event={lastFailure} events={currentEvents} hasFailedChecks={failedValidations.length > 0} />}
+        {typeof blockedChild === 'string' ? <button onClick={() => onOpenTask(blockedChild)}>{t('app.open_blocked_subtask', { id: blockedChild })}</button>
+          : !lastFailure && !failedValidations.length && <p>{t('app.no_failure_reason_recorded')}</p>}
+      </section>}
       <TaskAgent task={task} />
       {task.plan && structuredPlan ? <StructuredPlan plan={task.plan} /> : <>
         <section><h3>{t("app.plan")}</h3>{task.plan ? <TaskMarkdown>{task.plan.plan_markdown}</TaskMarkdown> : <p>{t("app.no_plan_yet")}</p>}</section>
@@ -668,15 +753,6 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rep
         {phases.map((phase, index) => <li key={`${index}-${phase}`}><span>{index + 1}</span><p>{phase}</p></li>)}
       </ol></section>}
       {!structuredPlan && <section><h3>{t("app.brief")}</h3>{task.plan ? <TaskMarkdown>{task.plan.brief_markdown}</TaskMarkdown> : <p>{t("app.planning_has_not_produced_a_brief_yet")}</p>}</section>}
-      {(task.status === 'FAILED' || task.stage === 'blocked') && (lastFailure || failedValidations.length > 0) && <section className="task-failure" aria-label={t("app.last_failure")}>
-        <h3>{t("app.last_failure")}</h3>
-        {failedValidations.map(validation => <ValidationEvidence key={validation.id || validation.created_at}
-          validation={validation} attempt={validation.attempt ?? latestAttempt?.number} failed loadLog={loadValidationLog} />)}
-        {lastFailure && <article className="evidence-row">
-          <b>{failedValidations.length ? t("app.why_execution_stopped") : t("app.execution_stopped")}</b>
-          <pre>{eventFailureReason(lastFailure) || String(lastFailure.payload.outcome || lastFailure.type.replaceAll('.', ' '))}</pre>
-        </article>}
-      </section>}
       {task.stage === 'planning' && !task.planning_question && <section className="planning-live" aria-live="polite">
         <h3>{t("app.pi_is_planning")}</h3>
         <div className="thinking">{tr("app.repository_aware_planning_is_active", { value: <i aria-hidden="true" /> })}</div>
@@ -700,7 +776,9 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rep
       {!!task.events?.length && <section className="task-activity"><h3>{t("app.activity")}</h3>{task.events.slice(0, 12).map((event) => {
         const summary = eventFailureReason(event) || (event.type === 'validation.completed'
           ? t("app.exit_code", { value: event.payload.exit_code ?? 'unknown', value1: event.payload.command || '' })
-          : event.type === 'pi.step' && typeof event.payload.summary === 'string' ? event.payload.summary : '')
+          : event.type === 'pi.step' && typeof event.payload.summary === 'string' ? event.payload.summary
+          : event.type.includes('validation_amendment') || event.type.startsWith('advisor.parent_validation_')
+            ? String(event.payload.reason || '') : '')
         return <p className="timeline-row" key={event.sequence}><time dateTime={event.created_at}>{new Date(event.created_at).toLocaleString(getLocale())}</time><span className="event-type">{event.type.replaceAll('.', ' ')}</span>{summary && <em className="event-summary">{summary}</em>}</p>
       })}</section>}
       {task.planning_question && <section className="planner-question">
@@ -719,20 +797,18 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rep
         <SkillChips label={t("app.skills_used")} skills={task.used_skills || []} empty={t("app.none_recorded")} revisions={task.skill_revisions} />
         {!!loadedPackages.length && <SkillChips label={t("app.pi_packages_loaded")} skills={loadedPackages} empty="" revisions={task.loaded_packages || task.skill_revisions} />}
       </div>
-      <section>
+      {!task.validations?.length && <section>
         <h3>{t("app.validation")}</h3>
-        {task.validations?.length ? task.validations.map((validation) => (
-          <ValidationEvidence key={validation.id || `${validation.command}-${validation.created_at}`}
-            validation={validation} attempt={validation.attempt ?? undefined} loadLog={loadValidationLog} />
-        )) : validations.length ? validations.map((command) => (
+        {validations.length ? validations.map((command) => (
           <code key={command}>{command}</code>
         )) : <p>{t("app.no_checks_declared_yet")}</p>}
-      </section>
+      </section>}
       {!!task.attempts?.length && <section><h3>{t("app.attempts")}</h3>{task.attempts.map((attempt) => (
-        <p className="timeline-row attempt-row" key={attempt.number}><time dateTime={attempt.created_at}>{new Date(attempt.created_at).toLocaleString(getLocale())}</time> · <b>#{attempt.number}</b> {attempt.outcome || t("app.running_2")}</p>
+        <AttemptEvidence key={attempt.number} attempt={attempt}
+          checks={task.validations?.filter(validation => validation.attempt === attempt.number).length ?? 0} />
       ))}</section>}
       {!!task.escalations?.length && <section><h3>{t("app.escalations")}</h3>{task.escalations.map((item) => (
-        <article className="evidence-row" key={item.created_at}><time className="evidence-date" dateTime={item.created_at}>{new Date(item.created_at).toLocaleString(getLocale())}</time><b>{item.reason}</b><p>{item.diagnosis || item.status}</p></article>
+        <article className="evidence-row" key={item.created_at}><time className="evidence-date" dateTime={item.created_at}>{new Date(item.created_at).toLocaleString(getLocale())}</time><b>{item.reason === 'work_package' ? t('app.advisor_diagnosis') : item.reason}</b><p>{item.diagnosis || item.status}</p></article>
       ))}</section>}
       <section className="git-evidence">
         <h3>{t("app.git_evidence")}</h3>
@@ -760,10 +836,158 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rep
   )
 }
 
-function ValidationEvidence({ validation, attempt, failed, loadLog }: {
+function AttemptEvidence({ attempt, checks }: { attempt: NonNullable<Task['attempts']>[number]; checks: number }) {
+  const limits = attempt.output_limits ?? []
+  const slice = typeof attempt.progress.slice_title === 'string' ? attempt.progress.slice_title : ''
+  return <details className="attempt-evidence">
+    <summary className="attempt-summary">
+      <time dateTime={attempt.created_at}>{new Date(attempt.created_at).toLocaleString(getLocale())}</time>
+      {' · '}<b>#{attempt.number}</b>{' '}
+      {attempt.outcome === 'output_limit_reached' ? t('app.attempt_output_limit') : attempt.outcome || t('app.running_2')}
+      {attempt.progress.parent_validation_amendment != null && <> {' · '}{t('app.validation_only_attempt')}</>}
+      {!!limits.length && <> {' · '}{t('app.attempt_truncated_count', { count: formatNumber(limits.length) })}</>}
+    </summary>
+    <div className="attempt-details">
+      {slice && <strong>{slice}</strong>}
+      {attempt.outcome && attempt.updated_at && <p>{t('app.attempt_ended', { date: new Date(attempt.updated_at).toLocaleString(getLocale()) })}</p>}
+      {(attempt.model_calls != null || attempt.tool_calls != null) && <p>{t('app.attempt_usage', {
+        calls: formatNumber(attempt.model_calls ?? 0),
+        tools: attempt.tool_calls == null ? '—' : formatNumber(attempt.tool_calls),
+        tokens: formatNumber(attempt.output_tokens ?? 0),
+      })}</p>}
+      <p>{t('app.attempt_checks', { count: formatNumber(checks) })}</p>
+      {attempt.checkpoint_sha && <p>{t(attempt.outcome === 'verified' ? 'app.attempt_verified_commit' : 'app.attempt_saved_commit')}{' '}
+        <code>{attempt.checkpoint_sha.slice(0, 12)}</code>
+      </p>}
+      {!!limits.length && <ul>
+        {limits.map((call, index) => <li key={index}>
+          {call.recorded_at && <time dateTime={call.recorded_at}>{new Date(call.recorded_at).toLocaleTimeString(getLocale())}</time>}
+          {' '}{call.model}{' '}{t('app.attempt_call_truncated', {
+            tokens: call.output_tokens == null ? '—' : formatNumber(call.output_tokens),
+            limit: call.max_output_tokens == null ? '' : ` / ${formatNumber(call.max_output_tokens)}`,
+          })}
+          {call.reasoning_only && <> {' · '}{t('app.attempt_reasoning_only')}</>}
+        </li>)}
+      </ul>}
+    </div>
+  </details>
+}
+
+function TestReportPage({ taskId, task, api, error }: {
+  taskId: string | null
+  task: Task | null
+  api: Pick<Api, 'getValidationReport' | 'getValidationLog'>
+  error: string
+}) {
+  const title = t('app.test_reports')
+  useEffect(() => {
+    const previous = document.title
+    document.title = [taskId, title, t('app.carlo')].filter(Boolean).join(' · ')
+    return () => { document.title = previous }
+  }, [taskId, title])
+  return <main className="test-report-page">
+    <header className="test-report-header">
+      <a href={taskId ? `/?task=${encodeURIComponent(taskId)}` : '/'}>{taskId ? t('app.back_to_task', { task: taskId }) : t('app.board')}</a>
+      <h1>{title}</h1>
+      {task && <p>{task.title} <span>· {p('app.test_report_runs', task.validations?.length ?? 0)}</span></p>}
+    </header>
+    {error && <p role="alert">{error}</p>}
+    {!taskId ? <p>{t('app.test_report_missing_task')}</p>
+      : task ? <TaskTestReports task={task} api={api} />
+      : !error && <p role="status">{t('app.test_report_loading')}</p>}
+  </main>
+}
+
+function TaskTestReports({ task, api }: {
+  task: Task
+  api: Pick<Api, 'getValidationReport' | 'getValidationLog'>
+}) {
+  const days = new Map<string, NonNullable<Task['validations']>>()
+  const formatter = new Intl.DateTimeFormat(getLocale(), { dateStyle: 'long' })
+  for (const run of [...(task.validations ?? [])].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))) {
+    const day = formatter.format(new Date(run.created_at))
+    const runs = days.get(day) ?? []
+    runs.push(run)
+    days.set(day, runs)
+  }
+  if (!days.size) return <p>{t('app.test_report_no_runs')}</p>
+  return <section className="task-test-reports" aria-label={t('app.test_reports')}>
+    {[...days].map(([day, runs], index) => <details className="report-day" key={day} open={index === 0}>
+      <summary>{day} <span>{p('app.test_report_runs', runs.length)}</span></summary>
+      {runs.map((run, runIndex) => <TestRun key={run.id ?? `${run.command}-${run.created_at}`} taskId={task.id}
+        run={run} api={api} initiallyOpen={index === 0 && runIndex === 0} />)}
+    </details>)}
+  </section>
+}
+
+function TestRun({ taskId, run, api, initiallyOpen }: {
+  taskId: string
+  run: NonNullable<Task['validations']>[number]
+  api: Pick<Api, 'getValidationReport' | 'getValidationLog'>
+  initiallyOpen: boolean
+}) {
+  const [open, setOpen] = useState(initiallyOpen)
+  const [report, setReport] = useState<TestReport>()
+  const [error, setError] = useState(false)
+  const { id, exit_code: exitCode } = run
+  useEffect(() => {
+    if (!open || id == null || exitCode == null) return
+    let active = true
+    setError(false)
+    void api.getValidationReport(taskId, id).then(
+      data => { if (active) setReport(data) },
+      () => { if (active) setError(true) },
+    )
+    return () => { active = false }
+  }, [open, taskId, id, exitCode, api])
+
+  const status = exitCode == null ? 'running' : exitCode === 0 ? 'passed' : 'failure'
+  const result = run.classification === 'TIMED_OUT' ? t('app.test_report_timed_out')
+    : run.classification === 'CANCELLED' ? t('app.test_report_cancelled')
+    : run.classification === 'TESTS_SKIPPED' ? t('app.test_result_skipped')
+    : t(`app.test_result_${status}`)
+  return <details className="report-run" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>
+      <time dateTime={run.created_at}>{new Date(run.created_at).toLocaleTimeString(getLocale(), { hour: '2-digit', minute: '2-digit' })}</time>
+      <span className={`report-result report-${status}`}>{result}</span>
+      {run.attempt != null && <span>{t('app.attempt_2', { attempt: run.attempt })}</span>}
+      <code>{run.command}</code>
+    </summary>
+    {open && <div className="report-run-body">
+      {error && <p role="alert">{t('app.test_report_unavailable')}</p>}
+      {id != null && exitCode != null && !report && !error && <p role="status">{t('app.test_report_loading')}</p>}
+      {report && <>
+        {!!report.errors.length && <p role="status">{t('app.test_report_partial', { files: report.errors.join(', ') })}</p>}
+        {!report.cases.length && !report.screenshots.length && <p>{t('app.test_report_empty')}</p>}
+        {!!report.cases.length && <ul className="report-cases" aria-label={t('app.test_report_cases')}>
+          {report.cases.map((test, index) => <li key={`${test.name}-${index}`}>
+            <span className={`report-result report-${test.status}`}>{t(`app.test_result_${test.status}`)}</span>
+            <strong>{test.name}</strong>
+            {test.duration && Number.isFinite(Number(test.duration)) && <time>{t('app.test_report_seconds', { duration: formatNumber(Number(test.duration), { maximumFractionDigits: 2 }) })}</time>}
+            {test.detail && <p>{test.detail}</p>}
+          </li>)}
+        </ul>}
+        {!!report.screenshots.length && <section className="report-gallery">
+          <h2>{t('app.test_report_screenshots')}</h2>
+          <div className="report-screenshots">{report.screenshots.map(image => {
+            const url = `/api/tasks/${encodeURIComponent(taskId)}/validations/${id}/report/screenshots/${image.file.split('/').map(encodeURIComponent).join('/')}`
+            return <figure key={image.file}>
+              <a href={url} target="_blank" rel="noreferrer"><img src={url} alt={image.name} loading="lazy" /></a>
+              <figcaption>{image.name}{image.test && <small>{image.test}</small>}</figcaption>
+            </figure>
+          })}</div>
+        </section>}
+      </>}
+      <ValidationEvidence validation={run} loadLog={validationId => api.getValidationLog(taskId, validationId)} hideHeader />
+    </div>}
+  </details>
+}
+
+function ValidationEvidence({ validation, attempt, failed, loadLog, hideHeader = false }: {
   validation: NonNullable<Task['validations']>[number]
   attempt?: number
   failed?: boolean
+  hideHeader?: boolean
   loadLog: (id: number) => Promise<{ content: string; tail_bytes: number }>
 }) {
   const [log, setLog] = useState<string>()
@@ -783,9 +1007,9 @@ function ValidationEvidence({ validation, attempt, failed, loadLog }: {
     }
   }
   return <article className="evidence-row validation-evidence">
-    <time className="evidence-date" dateTime={validation.created_at}>{new Date(validation.created_at).toLocaleString(getLocale())}</time>
+    {!hideHeader && <><time className="evidence-date" dateTime={validation.created_at}>{new Date(validation.created_at).toLocaleString(getLocale())}</time>
     <b>{tr("app.exit_code_2", { value: failed ? t("app.failed_check") : validation.classification.replaceAll('_', ' '), value2: attempt != null ? t("app.attempt_2", { attempt: attempt }) : '', value3: validation.exit_code ?? t("app.running_2") })}</b>
-    <code>{validation.command}</code>
+    <code>{validation.command}</code></>}
     <pre>{validation.summary || t("app.no_output_was_recorded_for_this_command")}</pre>
     {validation.id != null && <details className="validation-log" onToggle={event => {
       if (event.currentTarget.open && log === undefined && !error) void load()
@@ -795,6 +1019,68 @@ function ValidationEvidence({ validation, attempt, failed, loadLog }: {
       {error && <p role="alert">{error} <button onClick={() => void load()}>{t("app.retry_loading_log")}</button></p>}
       {log !== undefined && <pre>{log}</pre>}
     </details>}
+  </article>
+}
+
+function ReplanDialog({ kind, taskId, close, confirm }: {
+  kind: ReplanKind
+  taskId: string
+  close: () => void
+  confirm: (note?: string) => void
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const node = dialog.current
+    if (!node || node.open) return
+    if (node.showModal) node.showModal()
+    else node.open = true
+  }, [])
+
+  function dismiss() {
+    dialog.current?.close?.()
+    close()
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const note = String(new FormData(event.currentTarget).get('note') ?? '').trim()
+    dismiss()
+    confirm(note || undefined)
+  }
+
+  return <dialog ref={dialog} className="modal-panel replan-panel" aria-labelledby="replan-title" aria-describedby="replan-impact"
+    onCancel={event => { event.preventDefault(); dismiss() }}>
+    <header><div><span className="task-id">{taskId}</span><h2 id="replan-title">{t(kind === 'technical' ? 'app.replan_technical_plan' : 'app.replan_subtasks')}</h2></div></header>
+    <form className="replan-form" onSubmit={submit}>
+      <p id="replan-impact">{t(kind === 'technical' ? 'app.replan_technical_impact' : 'app.replan_subtasks_impact')}</p>
+      <label>{t('app.replan_note')}<textarea name="note" rows={5} maxLength={4000} autoFocus /></label>
+      <footer>
+        <button type="button" onClick={dismiss}>{t('app.cancel')}</button>
+        <button type="submit" className="primary">{t('app.confirm_replan')}</button>
+      </footer>
+    </form>
+  </dialog>
+}
+
+function isFailureEvent(event: Event): boolean {
+  return event.type.endsWith('failed') || event.type.endsWith('budget_exceeded') || [
+    'execution.interrupted', 'execution.blocked', 'execution.retry_limit_reached', 'execution.output_limit_reached',
+    'execution.context_limit', 'context_pack.replan_required',
+  ].includes(event.type)
+}
+
+function FailureEvidence({ event, events, hasFailedChecks }: { event: Event; events: Event[]; hasFailedChecks: boolean }) {
+  const interrupted = event.type === 'execution.interrupted'
+  const previous = interrupted ? events.find(item => item.sequence < event.sequence && item.type === 'execution.interrupted') : undefined
+  const command = interrupted ? events.find(item => item.sequence < event.sequence && item.sequence > (previous?.sequence || 0)
+    && item.type === 'execution.command_interrupted')?.payload.command : undefined
+  const { interruption, limit } = event.payload
+  return <article className="evidence-row">
+    <time className="evidence-date" dateTime={event.created_at}>{new Date(event.created_at).toLocaleString(getLocale())}</time>
+    <b>{t(interrupted ? 'app.execution_interrupted' : hasFailedChecks ? 'app.why_execution_stopped' : 'app.execution_stopped')}</b>
+    <pre>{eventFailureReason(event)}</pre>
+    {interrupted && typeof interruption === 'number' && typeof limit === 'number' && <p>{t('app.interruption_count', { interruption, limit })}</p>}
+    {typeof command === 'string' && <><b>{t('app.interrupted_command')}</b><code>{command}</code></>}
   </article>
 }
 

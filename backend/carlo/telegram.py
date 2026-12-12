@@ -1,20 +1,38 @@
 import asyncio
 import json
 import logging
+import shlex
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import PurePath
 from typing import Any, Protocol
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from .domain import TaskStage, TaskStatus
-from .models import ActionRun, Event, NotificationCursor, NotificationDelivery, Task
+from .models import (
+    ActionRun, Attempt, Event, NotificationCursor, NotificationDelivery, PlanRevision,
+    Task, ValidationRun,
+)
 
 logger = logging.getLogger("carlo.telegram")
+HEARTBEAT = "execution.heartbeat"
+HEARTBEAT_INTERVAL = timedelta(hours=1)
+RUN_START_EVENTS = (
+    "execution.started", "task.retry.started", "task.rework.started",
+    "task.technical_replan.requested",
+)
+COMMAND_NAMES = frozenset({
+    "cargo", "cmake", "docker", "docker-compose", "git", "go", "gradle", "make",
+    "mvn", "node", "npm", "pnpm", "pytest", "python", "python3", "swift", "uv",
+    "xcodebuild", "yarn",
+})
 
 LABELS = {
     "task.created": "Task created",
@@ -24,12 +42,14 @@ LABELS = {
     "planning.question": "Planner question needs an answer",
     "plan.approved": "Plan approved",
     "execution.started": "Execution started",
+    HEARTBEAT: "Hourly progress",
     "execution.completed": "Task completed",
     "execution.blocked": "Execution blocked",
     "execution.failed": "Execution failed",
     "execution.interrupted": "Execution interrupted",
     "escalation.completed": "Escalation completed",
     "plan.amendment_proposed": "Plan amendment needs approval",
+    "plan.validation_amendment_approved": "Validation amendment approved",
     "system.started": "API server started (web interface)",
     "worker.started": "Task worker started (background execution)",
     "pi.update_completed": "Pi weekly update completed",
@@ -43,10 +63,11 @@ DETAIL_FIELDS = {
     "planning.completed": ("revision",),
     "planning.failed": ("error",),
     "planning.question": ("text",),
-    "execution.blocked": ("outcome", "reason", "error"),
-    "execution.failed": ("outcome", "error"),
+    "execution.blocked": ("outcome", "reason", "error", "stop"),
+    "execution.failed": ("outcome", "reason", "error", "stop"),
     "execution.interrupted": ("interruption", "limit", "error"),
     "plan.amendment_proposed": ("summary", "reason"),
+    "plan.validation_amendment_approved": ("revision", "child_id", "reason"),
     "system.started": ("hostname", "pi_version"),
     "worker.started": ("hostname", "pi_version"),
     "pi.update_completed": ("version", "previous_version"),
@@ -56,6 +77,8 @@ DETAIL_FIELDS = {
     "pi.packages_update_completed": ("summary", "updated", "unchanged", "failed"),
 }
 ALWAYS_NOTIFY_EVENTS = {
+    HEARTBEAT,
+    "plan.validation_amendment_approved",
     "system.started",
     "worker.started",
     "pi.update_completed",
@@ -139,7 +162,7 @@ def telegram_enabled(token: str, chat_id: str) -> bool:
     )
 
 
-def format_event(event: Event, app_origin: str = "") -> tuple[str, str]:
+def format_event(event: Event, app_origin: str = "", *, details: dict[str, str] | None = None) -> tuple[str, str]:
     severity = (
         "blocking"
         if event.type in BLOCKING_EVENTS
@@ -151,16 +174,139 @@ def format_event(event: Event, app_origin: str = "") -> tuple[str, str]:
         label += f", {event.payload['tasks_created']} tasks created"
     identity = event.task_id or "CARLO"
     lines = [f"[{severity.upper()}] {identity} — {label}"]
+    if event.type == HEARTBEAT:
+        lines.extend(event.payload["lines"])
+    payload = {**event.payload, **(details or {})}
     for key in DETAIL_FIELDS.get(event.type, ()):
-        if key not in event.payload:
+        value = payload.get(key)
+        if value is None:
             continue
-        value = event.payload[key]
         rendered = str(value).replace("\n", " ")[:240]
         lines.append(f"{key}: {rendered}")
     if event.task_id and app_origin:
         task_id = urllib.parse.quote(event.task_id, safe="")
         lines.append(f"Open task: {app_origin.rstrip('/')}/?task={task_id}")
     return "\n".join(lines)[:3900], severity
+
+
+def _working(task: Task | None) -> bool:
+    return (
+        task is not None and task.status == TaskStatus.IN_PROGRESS
+        and task.stage != TaskStage.BLOCKED and task.superseded_at is None
+    )
+
+
+def _elapsed(since: datetime, now: datetime) -> str:
+    minutes = (now - since) // timedelta(minutes=1)
+    return f"{minutes} min" if minutes > 0 else "less than a minute"
+
+
+def _command_name(command: str) -> str:
+    words = shlex.shlex(command, posix=True)
+    words.whitespace_split = True
+    try:
+        for word in words:
+            key, equals, _ = word.partition("=")
+            if equals and key.isidentifier():
+                continue
+            executable = PurePath(word).name
+            if executable in COMMAND_NAMES:
+                return executable
+            break
+    except ValueError:
+        pass
+    return "shell command"
+
+
+def _validation_failure_reason(payload: dict[str, Any]) -> str:
+    failures = [
+        failure for report in payload.get("test_results") or []
+        if isinstance(report, dict)
+        for failure in report.get("failures") or []
+        if isinstance(failure, dict)
+    ]
+    if failures and all(
+        "Failed to activate application" in str(failure.get("message", ""))
+        and "Running Background" in str(failure.get("message", ""))
+        for failure in failures
+    ):
+        return "XCTest could not bring the app to the foreground (Running Background)."
+    if failures and failures[0].get("test"):
+        return f"XCTest failed in {failures[0]['test']}."
+    command = _command_name(str(payload.get("command") or ""))
+    classification = payload.get("classification")
+    if classification == "TIMED_OUT":
+        return f"The {command} validation timed out."
+    if classification == "REPEAT_PREVENTED":
+        return f"The {command} validation was skipped after an earlier timeout on the same checkout."
+    if classification == "TESTS_SKIPPED":
+        return f"The {command} validation did not run its required tests."
+    return f"The {command} validation failed with exit code {payload['exit_code']}."
+
+
+async def _failure_details(session: AsyncSession, event: Event) -> dict[str, str]:
+    if event.type not in {"execution.failed", "execution.blocked"} or not event.task_id:
+        return {}
+    if event.payload.get("reason") or event.payload.get("error"):
+        return {}
+    start = await session.scalar(select(func.max(Event.sequence)).where(
+        Event.task_id == event.task_id, Event.sequence < event.sequence,
+        Event.type.in_((*RUN_START_EVENTS, "implementation.attempt_started", "execution.failed", "execution.blocked")),
+    ))
+    evidence = (await session.scalars(select(Event).where(
+        Event.task_id == event.task_id, Event.sequence > (start or 0), Event.sequence < event.sequence,
+        Event.type.in_((
+            "validation.completed", "execution.retry_limit_reached", "escalation.human_required",
+            "execution.interrupted", "execution.context_limit", "planning.technical.failed",
+        )),
+        or_(Event.type != "validation.completed", Event.payload["exit_code"].astext != "0"),
+    ).order_by(Event.sequence.desc()).limit(12))).all()
+    details: dict[str, str] = {}
+    for item in evidence:
+        if item.type == "execution.retry_limit_reached":
+            if reason := item.payload.get("reason"):
+                details.setdefault("stop", reason)
+        elif "reason" not in details:
+            reason = (
+                _validation_failure_reason(item.payload) if item.type == "validation.completed"
+                else item.payload.get("reason") or item.payload.get("error")
+            )
+            if reason:
+                details["reason"] = reason
+    return details
+
+
+async def _running_command(
+    session: AsyncSession, task: Task, attempt: Attempt | None,
+) -> tuple[str, datetime] | None:
+    active_since = await session.scalar(select(func.max(Event.created_at)).where(
+        Event.task_id == task.id, Event.type.in_((*RUN_START_EVENTS, "recovery.resumed")),
+    )) or task.created_at
+    if task.stage == TaskStage.VALIDATING:
+        run = await session.scalar(select(ValidationRun).where(
+            ValidationRun.task_id == task.id, ValidationRun.classification == "RUNNING",
+            ValidationRun.created_at >= active_since,
+        ).order_by(ValidationRun.id.desc()).limit(1))
+        if run:
+            return run.command, run.created_at
+
+    ended = aliased(Event)
+    started = await session.scalar(select(Event).where(
+        Event.task_id == task.id, Event.type == "execution.command_started",
+        Event.created_at >= max(active_since, attempt.created_at if attempt else active_since),
+        Event.payload["background"].astext.is_distinct_from("true"),
+        ~select(ended.sequence).where(
+            ended.task_id == task.id, ended.sequence > Event.sequence,
+            ended.type.in_((
+                "execution.command_finished", "execution.command_interrupted", "execution.command_timed_out",
+            )),
+            ended.payload["pid"].astext == Event.payload["pid"].astext,
+            ended.payload["owner_pid"].astext == Event.payload["owner_pid"].astext,
+        ).exists(),
+    ).order_by(Event.sequence.desc()).limit(1))
+    if started:
+        return started.payload.get("command", ""), started.created_at
+    return None
 
 
 class TelegramNotifier:
@@ -197,6 +343,65 @@ class TelegramNotifier:
                 .on_conflict_do_nothing(index_elements=["destination"])
             )
             await session.commit()
+
+    async def queue_heartbeat(self, task_id: str, now: datetime | None = None) -> bool:
+        now = now or datetime.now(UTC)
+        async with self.session_factory() as session:
+            cursor = await session.get(NotificationCursor, self.destination, with_for_update=True)
+            task = await session.get(Task, task_id)
+            if cursor is None or task is None or not _working(task):
+                return False
+            since = await session.scalar(select(func.max(Event.created_at)).where(
+                Event.task_id == task_id, Event.type.in_((*RUN_START_EVENTS, HEARTBEAT)),
+            )) or task.updated_at
+            if now - since < HEARTBEAT_INTERVAL:
+                return False
+
+            attempt = await session.scalar(select(Attempt).where(
+                Attempt.task_id == task_id,
+            ).order_by(Attempt.number.desc()).limit(1))
+            plan = await session.scalar(select(PlanRevision).where(
+                PlanRevision.task_id == task_id, PlanRevision.revision == task.approved_plan_revision,
+            ))
+            phase = task.stage.value.replace("_", " ").capitalize()
+            progress = [f"Attempt #{attempt.number}"] if attempt else []
+            packages = plan.metadata_json.get("technical_packages") if plan else None
+            if packages:
+                index = plan.metadata_json.get("technical_package_index", 0)
+                progress.append(f"Step {index + 1}/{len(packages)}")
+            lines = [" · ".join([*progress, phase])]
+
+            checkpoint = await session.scalar(select(Attempt.checkpoint_sha).where(
+                Attempt.task_id == task_id, Attempt.outcome == "verified",
+                Attempt.checkpoint_sha.is_not(None),
+            ).order_by(Attempt.number.desc()).limit(1))
+            if checkpoint:
+                lines.append(f"Verified checkpoint: {checkpoint[:8]}")
+            passed, failed = (await session.execute(select(
+                func.count().filter(ValidationRun.exit_code == 0),
+                func.count().filter(ValidationRun.exit_code != 0),
+            ).where(
+                ValidationRun.task_id == task_id, ValidationRun.updated_at > since,
+                ValidationRun.classification.not_in(("CANCELLED", "REPEAT_PREVENTED")),
+            ))).one()
+            if passed or failed:
+                lines.append(f"New checks: {passed} passed, {failed} failed")
+            else:
+                lines.append("No new validation results")
+
+            command = await _running_command(session, task, attempt)
+            if command:
+                raw, started_at = command
+                lines.append(f"Running {_command_name(raw)} · {_elapsed(started_at, now)} elapsed")
+            last_event = await session.scalar(select(func.max(Event.created_at)).where(
+                Event.task_id == task_id, Event.type != HEARTBEAT,
+            ))
+            if last_event is not None:
+                lines.append(f"Last activity: {_elapsed(last_event, now)} ago")
+
+            session.add(Event(task_id=task_id, type=HEARTBEAT, payload={"lines": lines}, created_at=now))
+            await session.commit()
+            return True
 
     async def deliver_next(self) -> bool:
         await self.initialize_cursor()
@@ -254,13 +459,18 @@ class TelegramNotifier:
                     task is not None and task.parent_task_id is not None
                     and task.created_source == "plan"
                 )
-            if event.type not in NOTIFY_EVENTS or automatic_child_event:
+            stale_heartbeat = event.type == HEARTBEAT and (
+                now - event.created_at >= HEARTBEAT_INTERVAL
+                or not _working(await session.get(Task, event.task_id))
+            )
+            if event.type not in NOTIFY_EVENTS or automatic_child_event or stale_heartbeat:
                 delivery.status = "skipped"
                 cursor.last_sequence = event.sequence
                 await session.commit()
                 return True
 
-            message, severity = format_event(event, self.app_origin)
+            details = await _failure_details(session, event)
+            message, severity = format_event(event, self.app_origin, details=details)
             if (
                 self.level == "blocking"
                 and severity != "blocking"
@@ -437,9 +647,20 @@ async def _status_message(
     return "\n".join(lines)
 
 
-async def notification_loop(notifier: TelegramNotifier) -> None:
+async def notification_loop(
+    notifier: TelegramNotifier, active_task: Callable[[], str | None],
+) -> None:
     await notifier.initialize_cursor()
+    loop = asyncio.get_running_loop()
+    next_heartbeat_check = loop.time()
     while True:
+        task_id = active_task()
+        if task_id is not None and loop.time() >= next_heartbeat_check:
+            next_heartbeat_check = loop.time() + 30
+            try:
+                await notifier.queue_heartbeat(task_id)
+            except Exception:
+                logger.exception("Telegram progress update failed")
         try:
             delivered = await notifier.deliver_next()
         except Exception:

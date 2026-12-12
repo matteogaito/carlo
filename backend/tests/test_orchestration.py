@@ -292,6 +292,7 @@ async def empty_orchestration_store():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("verified", [False, True])
 async def test_requested_technical_replan_restores_verified_code_before_planning(tmp_path: Path, verified: bool) -> None:
+    note = "Run the retry test first."
     repository = repository_at(tmp_path / "repo")
     workspace = GitWorkspace(repository, "carlo-Dev")
     checkout = await workspace.prepare("TST-1", "Parent")
@@ -335,6 +336,7 @@ async def test_requested_technical_replan_restores_verified_code_before_planning
                          }, approved_at=datetime.now(UTC)),
             Event(task=child, type="task.technical_replan.requested", payload={
                 "previous_revision": 2, "feature_revision": 1, "completed_slices": 0,
+                **({"note": note} if verified else {}),
             }),
         ])
         await session.commit()
@@ -351,6 +353,7 @@ async def test_requested_technical_replan_restores_verified_code_before_planning
                     assert not Path(cwd, "feature.txt").exists()
                 assert not Path(cwd, "scratch.sh").exists()
                 assert '"technical_replan"' in instruction
+                assert (f'"user_note": "{note}"' in instruction) == verified
                 return AgentResult(session_id, json.dumps({
                     "brief_markdown": "Current code inspected", "plan_markdown": "Finish remaining code",
                     "metadata": {
@@ -995,7 +998,7 @@ async def test_automatic_package_revision_gets_new_productive_retries(tmp_path: 
             self.profiles_seen.append(profile)
             self.implementation_calls += 1
             Path(cwd, "src/parser.py").write_text(
-                "done\n" if self.implementation_calls == 4 else "wrong\n"
+                "done\n" if self.implementation_calls == (4 if resume_review else 3) else "wrong\n"
             )
             return AgentResult(session_id, "done", (), 0)
 
@@ -1025,26 +1028,31 @@ async def test_automatic_package_revision_gets_new_productive_retries(tmp_path: 
         await engine.dispose()
         return
     assert [profile.name for profile in pipeline.provider.profiles_seen] == [
-        "implementation", "implementation", "implementation", "coder-expert" if advisor_action == "escalate" else "implementation",
+        "implementation", "implementation", "coder-expert" if advisor_action == "escalate" else "implementation",
     ]
     if advisor_action == "escalate":
         assert pipeline.provider.profiles_seen[-1].effort == "high"
         assert pipeline.provider.profiles_seen[-1].tools == ("read", "edit")
     async with factory() as session:
         attempts = (await session.scalars(select(Attempt).where(Attempt.task_id == "TST-2").order_by(Attempt.number))).all()
-        assert attempts[-1].provider_session_id == f"TST-2-{'coder-expert' if advisor_action == 'escalate' else 'implementation'}-4"
+        assert attempts[-1].provider_session_id == f"TST-2-{'coder-expert' if advisor_action == 'escalate' else 'implementation'}-3"
         assert [attempt.profile_id for attempt in attempts] == [
             profiles["implementation"].id, profiles["implementation"].id,
-            profiles["implementation"].id, profiles["coder-expert" if advisor_action == "escalate" else "implementation"].id,
+            profiles["coder-expert" if advisor_action == "escalate" else "implementation"].id,
         ]
         assert [attempt.outcome for attempt in attempts] == [
-            "validation_failed", "validation_failed", "validation_failed", "verified"
+            "validation_failed", "validation_failed", "verified"
         ]
     await engine.dispose()
 
 
 @pytest.mark.asyncio
-async def test_subtask_budget_stops_after_three_local_sessions_then_escalates(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tool_count,expected", [
+    (201, ["budget_exceeded"] * 3),
+    (0, ["output_limit_reached"] * 2),
+    (101, ["output_limit_reached"]),
+])
+async def test_subtask_attempt_limits_route_to_advisor(tmp_path: Path, tool_count: int, expected: list[str]) -> None:
     repository = repository_at(tmp_path / "repo")
     engine, factory = await empty_orchestration_store()
     package = {
@@ -1066,20 +1074,25 @@ async def test_subtask_budget_stops_after_three_local_sessions_then_escalates(tm
         async def run(self, profile, instruction, cwd, session_id, on_event=None):
             if profile.name == "advisor":
                 return AgentResult(session_id, json.dumps({"action": "blocked", "diagnosis": "Human needed"}), (), 0)
-            for _ in range(201):
+            for _ in range(tool_count):
                 await on_event({"type": "tool_execution_start", "toolName": "read", "args": {"path": "README.md"}})
-            raise AssertionError("the 201st tool must be stopped")
+            if tool_count == 201:
+                raise AssertionError("the 201st tool must be stopped")
+            raise OutputLimitError("Output token limit reached")
 
     pipeline = ImplementationPipeline(factory, Provider(), tmp_path / "artifacts")
     assert await pipeline.run("TST-2") == "blocked"
     async with factory() as session:
         attempts = (await session.scalars(select(Attempt).where(Attempt.task_id == "TST-2").order_by(Attempt.number))).all()
-        assert [attempt.outcome for attempt in attempts] == ["budget_exceeded", "budget_exceeded", "budget_exceeded"]
+        assert [attempt.outcome for attempt in attempts] == expected
         metrics = (await session.scalars(select(Event).where(Event.task_id == "TST-2", Event.type == "execution.session_metrics"))).all()
-        assert len(metrics) == 3
-        assert all(event.payload["outcome"] == "budget_exceeded" for event in metrics)
+        assert [event.payload["outcome"] for event in metrics] == expected
         escalation = await session.scalar(select(Escalation).where(Escalation.task_id == "TST-2"))
-        assert escalation.evidence["reason"] == "repeated_outcome"
+        if tool_count == 201:
+            assert escalation.evidence["reason"] == "repeated_outcome"
+        else:
+            assert "per-response output limit" in escalation.evidence["reason"]
+            assert await session.scalar(select(func.count(ValidationRun.id))) == 0
 
     class CrashedProvider:
         async def run(self, profile, instruction, cwd, session_id, on_event=None):
@@ -1574,27 +1587,28 @@ async def test_truncated_output_never_reaches_passing_regression_validation(tmp_
         )])
         await session.commit()
 
-    provider, _ = _output_limit_provider(tmp_path, always_truncate=True)
+    provider, calls_path = _output_limit_provider(tmp_path, always_truncate=True)
     monkeypatch.setattr(provider, "_runtime", lambda *args, **kwargs: (None, {}, ()))
     pipeline = ImplementationPipeline(factory, provider, tmp_path / "artifacts")
     try:
-        with pytest.raises(OutputLimitError, match="output token limit"):
-            await pipeline.run("TST-1")
+        assert await pipeline.run("TST-1") == "failed"
 
         assert not (repository / "validation-ran.txt").exists()
         assert (repository / "catalog.txt").read_text() == "partial work"
         async with factory() as session:
             assert await session.scalar(select(func.count(ValidationRun.id))) == 0
-            attempt = await session.scalar(select(Attempt))
-            assert attempt.outcome == "failed"
-            assert attempt.checkpoint_sha is None
+            attempts = list(await session.scalars(select(Attempt).order_by(Attempt.number)))
+            assert [attempt.outcome for attempt in attempts] == ["output_limit_reached"] * 2
+            assert all(attempt.checkpoint_sha is None for attempt in attempts)
             task = await session.get(Task, "TST-1")
             assert task.stage == TaskStage.IMPLEMENTING
-            events = (await session.scalars(select(Event).where(Event.type == "pi.step"))).all()
-            assert any(event.payload.get("kind") == "output_limit_retry" for event in events)
+            assert len(calls_path.read_text().splitlines()) == 2
+            assert attempts[0].provider_session_id != attempts[1].provider_session_id
+            assert "narrowest incomplete check" in attempts[1].instruction
             usage = (await session.scalars(select(Event).where(Event.type == "model.usage"))).all()
             assert len(usage) == 2
             assert all(event.payload["cost_usd"] is None for event in usage)
+            assert all(event.payload["stop_reason"] == "length" and event.payload["output_tokens"] == 16384 for event in usage)
     finally:
         await engine.dispose()
 

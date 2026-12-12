@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select, text
@@ -12,6 +12,7 @@ from carlo.api import approve_plan_revision
 from tests.fakes import delivery_contract
 from carlo.models import (
     ActionRun,
+    Attempt,
     Base,
     Event,
     NotificationCursor,
@@ -20,6 +21,7 @@ from carlo.models import (
     Project,
     Task,
     User,
+    ValidationRun,
 )
 from carlo.telegram import (
     TelegramCommandBot,
@@ -287,6 +289,117 @@ async def test_delivery_skips_history_and_is_not_duplicated_after_restart(factor
         )
         assert delivery is not None
         assert delivery.status == "sent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_validation", [True, False])
+async def test_failed_notification_uses_evidence_from_its_own_attempt(factory, with_validation) -> None:
+    async with factory() as session:
+        project = Project(name="CARLO", key="CAR", repository_path="/tmp/carlo")
+        session.add(Task(id="CAR-7", project=project, sequence=7, title="Test", goal="Verify"))
+        await session.commit()
+
+    await add_event(factory, "escalation.human_required", "CAR-7", {"reason": "Old unrelated detail"})
+    await add_event(factory, "implementation.attempt_started", "CAR-7", {"attempt": 11})
+    if with_validation:
+        await add_event(factory, "validation.completed", "CAR-7", {
+            "exit_code": 65, "command": "xcodebuild --some-private-option",
+            "test_results": [{"failures": [{
+                "test": "NotebookUITests.testLaunch()",
+                "message": "Failed to activate application (current state: Running Background)",
+            }]}],
+        })
+    await add_event(factory, "execution.retry_limit_reached", "CAR-7", {
+        "reason": "Advisor consultation limit reached (2/2).",
+    })
+    transport = FakeTransport()
+    notifier = TelegramNotifier(factory, transport, "token", "123", "blocking", app_origin="http://test")
+    await notifier.initialize_cursor()
+    await add_event(factory, "execution.failed", "CAR-7", {"outcome": "failed"})
+    assert await notifier.deliver_next()
+    message = transport.messages[0][2]
+    assert "Execution failed" in message
+    assert ("Running Background" in message) is with_validation
+    assert "Advisor consultation limit reached (2/2)." in message
+    assert "Old unrelated detail" not in message and "--some-private-option" not in message
+    assert message.endswith("http://test/?task=CAR-7")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", [TaskStage.IMPLEMENTING, TaskStage.VALIDATING])
+async def test_hourly_progress_reports_active_work_and_survives_restart(factory, stage) -> None:
+    now = datetime.now(UTC)
+    started_at = now - timedelta(hours=1)
+    command_at = now - timedelta(minutes=11)
+    async with factory() as session:
+        project = Project(name="CARLO", key="CAR", repository_path="/tmp/carlo")
+        session.add(project)
+        await session.flush()
+        task = Task(
+            id="CAR-7", project_id=project.id, sequence=7, title="Run checks", goal="Test it",
+            status=TaskStatus.IN_PROGRESS, stage=stage, approved_plan_revision=1,
+        )
+        session.add(task)
+        await session.flush()
+        session.add_all([
+            PlanRevision(
+                task=task, revision=1, brief_markdown="Brief", plan_markdown="Plan",
+                metadata_json={"technical_packages": [{}, {}, {}], "technical_package_index": 1},
+            ),
+            Attempt(task_id=task.id, number=1, outcome="verified", checkpoint_sha="a" * 40,
+                    instruction="Implement step 1", created_at=started_at),
+            Attempt(task_id=task.id, number=2, outcome="running", checkpoint_sha="b" * 40,
+                    instruction="Implement step 2", created_at=command_at),
+            Event(task=task, type="execution.started", created_at=started_at),
+            Event(task=task, type="recovery.resumed", created_at=now - timedelta(minutes=20)),
+            ValidationRun(task_id=task.id, command="make test", exit_code=0, classification="PASSED",
+                          summary="passed", updated_at=command_at),
+            ValidationRun(task_id=task.id, command="make test", exit_code=1, classification="FAILED",
+                          summary="failed", updated_at=command_at),
+        ])
+        if stage == TaskStage.VALIDATING:
+            session.add(ValidationRun(
+                task_id=task.id, command='TMPDIR="/path with a space" xcodebuild test --private-argument',
+                classification="RUNNING",
+                summary="running", created_at=command_at,
+            ))
+        else:
+            session.add_all([
+                Event(task=task, type="execution.command_started", created_at=command_at,
+                      payload={"command": "xcodebuild test --private-argument", "pid": 101, "owner_pid": 100}),
+                Event(task=task, type="execution.command_started", created_at=command_at,
+                      payload={"command": "npm test", "pid": 102, "owner_pid": 100}),
+                Event(task=task, type="execution.command_timed_out", created_at=now - timedelta(minutes=1),
+                      payload={"pid": 102, "owner_pid": 100}),
+            ])
+        await session.commit()
+
+    transport = FakeTransport()
+    notifier = TelegramNotifier(factory, transport, "token", "123", "blocking", app_origin="https://carlo.example")
+    await notifier.initialize_cursor()
+    assert not await notifier.queue_heartbeat("CAR-7", now - timedelta(seconds=1))
+    assert await notifier.queue_heartbeat("CAR-7", now)
+    assert await notifier.deliver_next()
+    message = transport.messages[0][2]
+    assert "CAR-7 — Hourly progress" in message
+    assert "Attempt #2 · Step 2/3" in message
+    assert "Verified checkpoint: aaaaaaaa" in message
+    assert "New checks: 1 passed, 1 failed" in message
+    assert "Running xcodebuild · 11 min elapsed" in message
+    assert "private-argument" not in message
+    assert "path with a space" not in message
+    assert message.endswith("Open task: https://carlo.example/?task=CAR-7")
+
+    restarted = TelegramNotifier(factory, transport, "token", "123", "blocking")
+    assert not await restarted.queue_heartbeat("CAR-7", now + timedelta(minutes=59))
+    assert await restarted.queue_heartbeat("CAR-7", now + timedelta(hours=1))
+    async with factory() as session:
+        task = await session.get(Task, "CAR-7")
+        task.stage = TaskStage.BLOCKED
+        await session.commit()
+    assert await restarted.deliver_next()
+    assert not await restarted.queue_heartbeat("CAR-7", now + timedelta(hours=2))
+    assert len(transport.messages) == 1
 
 
 @pytest.mark.asyncio

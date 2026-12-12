@@ -102,19 +102,12 @@ else
     /bin/chmod 600 "$config_file"
 fi
 
-ensure_secret() {
-    name="$1"
-    format="$2"
-    current="$(sed -n "s/^${name}=//p" "$config_file" | tail -n 1)"
-    if [[ -n "$current" && "$current" != *CHANGE_ME* ]]; then
-        return
-    fi
-    generated="$(openssl rand "$format" 32)"
-    [[ -n "$generated" ]] || die "could not generate $name"
+write_config_value() {
+    local name="$1" value="$2" temporary_config
     temporary_config="$(mktemp "$config_file.tmp.XXXXXX")"
-    awk -v name="$name" -v replacement="$generated" '
+    awk -v name="$name" -v replacement="$value" '
         BEGIN { found = 0 }
-        $0 ~ "^" name "=" {
+        $0 ~ "^[[:space:]]*(export[[:space:]]+)?" name "=" {
             if (!found) print name "=" replacement
             found = 1
             next
@@ -128,6 +121,35 @@ ensure_secret() {
     /bin/mv "$temporary_config" "$config_file"
 }
 
+ensure_secret() {
+    local name="$1" format="$2" current generated
+    current="$(sed -n "s/^${name}=//p" "$config_file" | tail -n 1)"
+    if [[ -n "$current" && "$current" != *CHANGE_ME* ]]; then
+        return
+    fi
+    generated="$(openssl rand "$format" 32)"
+    [[ -n "$generated" ]] || die "could not generate $name"
+    write_config_value "$name" "$generated"
+}
+
+prompt_macos_development_team() {
+    local team
+    team="$(
+        unset CARLO_XCODE_DEVELOPMENT_TEAM
+        . "$config_file" >/dev/null
+        printf '%s' "${CARLO_XCODE_DEVELOPMENT_TEAM:-}"
+    )"
+    [[ -z "$team" ]] || return 0
+    while IFS= read -r -p "Apple Development team ID for macOS validations (Enter to skip): " team; do
+        [[ -n "$team" ]] || return 0
+        if [[ "$team" =~ ^[A-Z0-9]{10}$ ]]; then
+            write_config_value CARLO_XCODE_DEVELOPMENT_TEAM "$team"
+            return 0
+        fi
+        echo "Enter a 10-character Apple team ID using uppercase letters and digits." >&2
+    done
+}
+
 ensure_encryption_key() {
     ensure_secret CARLO_CREDENTIAL_ENCRYPTION_KEY -base64
 }
@@ -138,6 +160,9 @@ ensure_diagnostics_token() {
 
 ensure_encryption_key
 ensure_diagnostics_token
+if [[ "$platform" == Darwin && -t 0 ]]; then
+    prompt_macos_development_team
+fi
 
 /usr/bin/rsync -a \
     --exclude .git --exclude .worktrees --exclude .env --exclude .env.production \
@@ -148,7 +173,8 @@ ensure_diagnostics_token
 
 UV_CACHE_DIR="$state_root/uv-cache" "$uv_bin" sync --project "$install_root/backend" --no-dev
 "$npm_bin" ci --prefix "$install_root/frontend"
-"$npm_bin" run build --prefix "$install_root/frontend"
+/bin/bash "$install_root/scripts/versioned-build.sh" "$state_root" "$CARLO_SOURCE_ROOT" \
+    "$npm_bin" run build --prefix "$install_root/frontend"
 
 CARLO_STATE_ROOT="$state_root" "$runner" migrate
 CARLO_STATE_ROOT="$state_root" "$runner" bootstrap-admin

@@ -3,21 +3,22 @@
 import asyncio
 import json
 import os
+import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import uuid
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 def prepare_capture(command: str, directory: Path) -> tuple[str, dict[str, str]]:
     try:
         arguments = shlex.split(command)
     except ValueError:
-        return command, {}
-    if not any(Path(part).name == "xcodebuild" for part in arguments):
-        return command, {}
+        arguments = []
     executable = shutil.which("xcodebuild")
     if arguments and Path(arguments[0]).name == "xcodebuild":
         executable = shutil.which(arguments[0])
@@ -44,28 +45,85 @@ def prepare_capture(command: str, directory: Path) -> tuple[str, dict[str, str]]
     return command, environment
 
 
+def _snapshot_bundle(source: Path, archive: Path) -> None:
+    if source.resolve() in archive.parents:
+        raise ValueError("the result bundle contains the CARLO archive directory")
+
+    def ignore_non_bundle_entries(directory: str, names: list[str]) -> list[str]:
+        ignored = []
+        for name in names:
+            mode = (Path(directory) / name).lstat().st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+                ignored.append(name)
+        return ignored
+
+    with TemporaryDirectory(prefix="xcode-capture-", dir=archive.parent) as temporary:
+        staging = Path(temporary) / archive.name
+        shutil.copytree(source, staging, ignore=ignore_non_bundle_entries)
+        staging.rename(archive)
+
+
+def macos_development_team(arguments: list[str]) -> str:
+    team = os.getenv("CARLO_XCODE_DEVELOPMENT_TEAM", "")
+    if not team or sys.platform != "darwin" or not {"build", "build-for-testing", "test"}.intersection(arguments):
+        return ""
+    if {"archive", "test-without-building", "-xctestrun", "-xcconfig"}.intersection(arguments) or os.getenv("XCODE_XCCONFIG_FILE"):
+        return ""
+    if any(argument.startswith((
+        "DEVELOPMENT_TEAM=", "DEVELOPMENT_TEAM[", "CODE_SIGN_IDENTITY=", "CODE_SIGN_IDENTITY[",
+        "PROVISIONING_PROFILE", "CODE_SIGN_STYLE=Manual", "CODE_SIGNING_ALLOWED=NO",
+    )) for argument in arguments):
+        return ""
+    platforms = [
+        value.startswith("macosx") if option == "-sdk" else "platform=macOS" in value.split(",")
+        for option, value in zip(arguments, arguments[1:]) if option in {"-destination", "-sdk"}
+    ]
+    return team if platforms and all(platforms) else ""
+
+
 def capture(arguments: list[str]) -> int:
     executable = os.environ["CARLO_XCODEBUILD"]
+    team = macos_development_team(arguments)
+    if team and not re.fullmatch(r"[A-Z0-9]{10}", team):
+        print("CARLO: CARLO_XCODE_DEVELOPMENT_TEAM must be a 10-character Apple team ID.", file=sys.stderr)
+        return 2
     if not {"test", "test-without-building"}.intersection(arguments):
+        if team:
+            print(f"CARLO: Xcode development signing team: {team}", flush=True)
+            arguments = [*arguments, f"DEVELOPMENT_TEAM={team}"]
         return subprocess.call([executable, *arguments])
     directory = Path(os.environ["CARLO_XCODE_RESULTS"])
     identity = uuid.uuid4().hex
     bundle = directory / f"{identity}.xcresult"
-    effective = []
-    index = 0
-    while index < len(arguments):
-        if arguments[index] == "-resultBundlePath":
-            if index + 1 >= len(arguments):
-                return subprocess.call([executable, *arguments])
-            index += 2
-        else:
-            effective.append(arguments[index])
-            index += 1
-    effective.extend(["-resultBundlePath", str(bundle)])
+    effective = list(arguments)
+    if team:
+        effective.append(f"DEVELOPMENT_TEAM={team}")
+    sources = []
+    if "-resultBundlePath" in arguments:
+        index = arguments.index("-resultBundlePath") + 1
+        if index == len(arguments) or not arguments[index]:
+            return subprocess.call([executable, *arguments])
+        requested = Path(arguments[index]).absolute()
+        candidates = [requested]
+        if requested.suffix != ".xcresult":
+            candidates.append(requested.with_name(requested.name + ".xcresult"))
+        sources = [path for path in candidates if not os.path.lexists(path)]
+    else:
+        effective.extend(["-resultBundlePath", str(bundle)])
     record = {"bundle": str(bundle), "arguments": arguments, "effective_arguments": effective}
-    (directory / f"{identity}.json").write_text(json.dumps(record))
+    record_path = directory / f"{identity}.json"
+    record_path.write_text(json.dumps(record))
     print("CARLO: Xcode invocation: " + shlex.join([executable, *effective]), flush=True)
-    return subprocess.call([executable, *effective])
+    exit_code = subprocess.call([executable, *effective])
+    source = next((path for path in sources if not path.is_symlink() and path.is_dir()), None)
+    if source is not None:
+        record["source"] = str(source.resolve())
+        try:
+            _snapshot_bundle(source, bundle)
+        except (OSError, ValueError) as error:
+            record["capture_error"] = f"Could not archive Xcode result bundle: {error}"
+        record_path.write_text(json.dumps(record))
+    return exit_code
 
 
 async def _object(bundle: Path, reference: str | None = None) -> dict:
@@ -95,6 +153,7 @@ def test_cases(node: dict, target: str = "") -> list[dict]:
     if status is not None:
         identifier = node.get("identifier", {}).get("_value", "")
         return [{"id": f"{target}/{identifier.removesuffix('()')}", "status": status,
+                 "duration": node.get("duration", {}).get("_value"),
                  "summary_ref": node.get("summaryRef", {}).get("id", {}).get("_value")}]
     result = []
     for value in node.values():
@@ -123,21 +182,50 @@ def summarize_cases(cases: list[dict], selectors: list[str]) -> dict:
             "skipped_tests": [case["id"] for case in selected if case["status"] == "Skipped"]}
 
 
-async def read_results(directory: Path) -> list[dict]:
+def _report_bundle_records(directory: Path, report_dir: Path, captured: list[dict]) -> list[dict]:
+    if report_dir.resolve() != report_dir:
+        return []
+    sources = {record.get("source") for record in captured}
+    records = []
+    for source in sorted(report_dir.glob("*.xcresult")):
+        if source.is_symlink() or not source.is_dir() or str(source) in sources:
+            continue
+        bundle = directory / f"{uuid.uuid4().hex}.xcresult"
+        record = {"bundle": str(bundle), "arguments": [], "discovered": True}
+        try:
+            directory.mkdir(exist_ok=True)
+            _snapshot_bundle(source, bundle)
+        except (OSError, ValueError) as error:
+            record["capture_error"] = f"Could not archive Xcode result bundle: {error}"
+        records.append(record)
+    return records
+
+
+async def read_results(directory: Path, report_dir: Path | None = None) -> list[dict]:
     reports = []
-    for path in sorted(directory.glob("*.json")):
-        record = json.loads(path.read_text())
+    records = [json.loads(path.read_text()) for path in sorted(directory.glob("*.json"))]
+    if report_dir is not None and sys.platform == "darwin":
+        records.extend(await asyncio.to_thread(_report_bundle_records, directory, report_dir, records))
+    for record in records:
         bundle = Path(record["bundle"])
         report = {"bundle": str(bundle)}
         try:
+            if capture_error := record.get("capture_error"):
+                raise ValueError(capture_error)
             if not bundle.is_dir():
                 raise ValueError("Xcode did not produce a result bundle")
             root = await _object(bundle)
             cases = []
-            for action in root.get("actions", {}).get("_values", []):
+            actions = root.get("actions", {}).get("_values", [])
+            for action in actions:
                 reference = action.get("actionResult", {}).get("testsRef", {}).get("id", {}).get("_value")
                 if reference:
                     cases.extend(test_cases(await _object(bundle, reference)))
+            if record.get("discovered") and not cases and not any(
+                action.get("schemeCommandName", {}).get("_value", "").lower() == "test"
+                for action in actions
+            ):
+                continue
             selectors = []
             arguments = record["arguments"]
             for index, argument in enumerate(arguments):
@@ -150,6 +238,15 @@ async def read_results(directory: Path) -> list[dict]:
                 {"test": issue.get("testCaseName", {}).get("_value", ""),
                  "message": issue.get("message", {}).get("_value", "")}
                 for issue in root.get("issues", {}).get("testFailureSummaries", {}).get("_values", [])
+            ]
+            failures = {failure["test"].rstrip("()"): failure["message"] for failure in report["failures"]}
+            report["cases"] = [
+                {"name": case["id"], "status": (
+                    "passed" if case["status"] in {"Success", "Passed", "Expected Failure"}
+                    else "skipped" if case["status"] == "Skipped" else "failure"
+                ), "duration": case["duration"],
+                 "detail": failures.get(case["id"], failures.get(case["id"].partition("/")[2], ""))}
+                for case in cases
             ]
             report["skip_reasons"] = []
             sampled = set()

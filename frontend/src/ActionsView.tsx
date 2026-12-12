@@ -86,6 +86,7 @@ export function ActionsView({ api, projects, event, setError }: {
           <div><span>{t("actions.automation")}</span><h1>{t("actions.project_actions")}</h1></div>
           <button onClick={() => setRunnersOpen(true)}>{t("actions.manage_runners")}</button>
         </header>
+        <p className="actions-integration-help">{t('actions.integration_help')}</p>
         <div className="project-action-grid">
           {projects.map((project) => {
             const catalog = catalogs[project.id]

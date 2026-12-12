@@ -17,8 +17,9 @@ from tests.fakes import add_managed_profiles, delivery_contract
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('missing_delivery', [False, True])
 async def test_goal_reaches_done_through_api_planning_worker_and_validation(
-    tmp_path: Path,
+    tmp_path: Path, missing_delivery: bool,
 ) -> None:
     repository = tmp_path / "repo"
     repository.mkdir()
@@ -86,7 +87,9 @@ async def test_goal_reaches_done_through_api_planning_worker_and_validation(
                                 } if "-technical-plan-" in session_id else {}),
                             }],
                             "validation_commands": [validation],
-                            "delivery": delivery_contract(validation),
+                            "delivery": {**delivery_contract(validation), "artifacts": [
+                                {"path": "missing.zip" if missing_delivery else "feature.txt", "label": "Feature delivery"},
+                            ], "integration_commands": [validation]},
                             "browser_validation": False,
                             "build_required": False,
                             "run_required": False,
@@ -109,7 +112,7 @@ async def test_goal_reaches_done_through_api_planning_worker_and_validation(
             return "idle"
 
     provider = Provider()
-    app = create_app(factory, provider, Settings(app_origin="http://test"))
+    app = create_app(factory, provider, Settings(app_origin="http://test", artifact_root=str(tmp_path / "artifacts")))
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         login = await client.post(
             "/api/auth/login",
@@ -139,6 +142,13 @@ async def test_goal_reaches_done_through_api_planning_worker_and_validation(
         pipeline = ImplementationPipeline(factory, provider, tmp_path / "artifacts")
         assert await Orchestrator(engine, factory, pipeline.run).run_next() == "CAR-2"
         detail = (await client.get(f'/api/tasks/{task["id"]}')).json()
+        if missing_delivery:
+            assert detail['stage'] == 'blocked'
+            child = (await client.get('/api/tasks/CAR-2')).json()
+            assert any(event['type'] == 'delivery.failed' and 'missing.zip' in event['payload']['reason'] for event in child['events'])
+            assert (await client.get('/api/downloads')).json()['items'] == []
+            await engine.dispose()
+            return
         assert detail["status"] == "DONE"
         child = (await client.get("/api/tasks/CAR-2")).json()
         assert "Objective: Create feature.txt containing done." in implementation_instructions[0]
@@ -149,6 +159,21 @@ async def test_goal_reaches_done_through_api_planning_worker_and_validation(
         assert child["checkpoint_sha"]
         assert child["validations"][0]["classification"] == "VERIFIED"
         assert any(event["type"] == "execution.completed" for event in child["events"])
+        downloads = (await client.get('/api/downloads')).json()
+        assert len(downloads['items']) == 1
+        download = downloads['items'][0]
+        assert download['task_id'] == task['id']
+        assert download['commit_sha'] == detail['checkpoint_sha']
+        assert download['name'] == 'feature.txt'
+        assert download['size_bytes'] == 4
+        assert 'archive_id' not in download and 'source' not in download
+        assert (await client.get(download['url'])).text == 'done'
+        assert (await client.get('/api/downloads?project_id=999')).json()['items'] == []
+        assert (await client.get('/api/downloads?task_id=UNKNOWN')).json()['items'] == []
+        assert (await client.get(download['url'] + 'missing')).status_code == 404
+        async with AsyncClient(transport=ASGITransport(app=app), base_url='http://test') as anonymous:
+            assert (await anonymous.get('/api/downloads')).status_code == 401
+            assert (await anonymous.get(download['url'])).status_code == 401
 
         another = (await client.post(
             "/api/tasks",
@@ -169,4 +194,32 @@ async def test_goal_reaches_done_through_api_planning_worker_and_validation(
         assert failed_parent["replan_allowed"] is True
         assert any(event["type"] == "context_pack.replan_required" for event in failed_child["events"])
         assert len(implementation_instructions) == 1
+        (repository / 'feature.txt').write_text('new unfinished build')
+        response = await client.get(download['url'])
+        assert response.text == 'done'
+        assert 'attachment' in response.headers['content-disposition']
+        assert response.headers['x-content-type-options'] == 'nosniff'
+        imported = await client.post(f"/api/projects/{project['id']}/downloads", json={
+            'task_id': task['id'], 'path': 'feature.txt', 'instructions': 'Existing file',
+        })
+        assert imported.status_code == 201
+        manual = imported.json()[0]
+        assert manual['verified'] is False and manual['commit_sha'] == ''
+        assert (await client.get(manual['url'])).text == 'new unfinished build'
+        first_page = (await client.get('/api/downloads?limit=1')).json()
+        assert first_page['items'][0]['verified'] is False
+        assert first_page['next_before'] == manual['delivery_id']
+        earlier = (await client.get(f"/api/downloads?limit=1&before={first_page['next_before']}")).json()
+        assert earlier['items'][0]['verified'] is True
+        assert earlier['items'][0]['url'] == download['url']
+        assert earlier['next_before'] is None
+        assert (await client.post(f"/api/projects/{project['id']}/downloads", json={
+            'task_id': task['id'], 'path': '../secret',
+        })).status_code == 422
+        assert (await client.post('/api/projects/999/downloads', json={
+            'task_id': task['id'], 'path': 'feature.txt',
+        })).status_code == 404
+        assert (await client.post(f"/api/projects/{project['id']}/downloads", headers={'Origin':'http://evil'}, json={
+            'task_id': task['id'], 'path': 'feature.txt',
+        })).status_code == 403
     await engine.dispose()

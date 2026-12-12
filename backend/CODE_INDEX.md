@@ -62,11 +62,13 @@ blocks with an explicit reason instead of automatically recovering the command.
 - Stop propagation: `carlo/worker.py::_run_implementation_with_stop`
 - Live artifact diagnostics: `carlo/api.py::diagnostic_task_logs`
 
-Xcode test validations capture a new `.xcresult` per invocation under that run's
-artifact directory, preserving any pre-existing result bundle requested by the
-plan. Ordinary shell chains use a PATH wrapper; simple absolute invocations are
-also captured. Absolute tool invocations inside shell programs retain legacy
-output checks. Structured XCTest cases distinguish passed, failed, skipped and
+Xcode writes to the explicit `-resultBundlePath` supplied by validation commands.
+CARLO archives the new bundle before returning control to the script. When the
+command omits the path, Xcode writes directly to a unique artifact directory.
+The PATH wrapper also covers Xcode called by nested shell scripts or test
+runners. Simple absolute invocations are captured as well. Other invocations
+can publish an `.xcresult` in `CARLO_TEST_REPORT_DIR`, where CARLO collects it
+without duplicating a captured invocation. XCTest cases distinguish passed, failed, skipped and
 missing selections; skipped required selections and runs with no executed checks
 fail validation. Reports include assertion failures and sampled skip reasons with
 source locations. Only result data is parsed; CARLO does not interpret Swift.
@@ -77,9 +79,23 @@ log path. Successful trailing checks cannot displace the failure evidence sent t
 Worker/Advisor. Authenticated task log reads accept validation IDs, enforce task
 ownership, stay under the artifact root and return a bounded tail.
 
-- Capture and structured evidence: `carlo/xcode_validation.py::prepare_capture`, `read_results`, `result_summary`
+- Capture and structured evidence: `carlo/xcode_validation.py::prepare_capture`, `capture`, `read_results`, `result_summary`
+- macOS development signing: `carlo/xcode_validation.py::macos_development_team` applies the configured `CARLO_XCODE_DEVELOPMENT_TEAM` during validation.
 - Retry/Advisor feedback: `carlo/orchestrator.py::_validation_feedback`, `ImplementationPipeline._latest_failed_validations`
 - Authenticated log reader: `carlo/api.py::validation_log`, `_artifact_tail`
+
+## Test reports and checkpoint screenshots
+
+Validation commands receive a per-run `CARLO_TEST_REPORT_DIR`. The report shows
+JUnit cases, XCTest cases from captured bundles, and named screenshots. The API
+resolves them beside the task's own validation log under the artifact root.
+When a command names the project-local `.artifacts/xcode/report` directory,
+CARLO also snapshots the XML and screenshots written during that validation.
+Opening a completed run can recover files still in the project directory when
+their write times match the run. Archived evidence survives later runs.
+
+- Capture and reading: `carlo/test_reports.py::report_environment`, `snapshot_project_report`, `export_xcode_attachments`, `read_report`
+- Task-scoped endpoints: `carlo/api.py::validation_report`, `validation_screenshot`
 
 ## Per-task model cost estimates
 
@@ -116,6 +132,9 @@ Plan approval records the number of newly created tasks, including parent revisi
 
 - Approval and child events: `carlo/api.py::approve_plan_revision`, `carlo/api.py::_materialize_plan_subtasks`
 - Summary and filtering: `carlo/telegram.py::format_event`, `TelegramNotifier.deliver_next`
+- Hourly progress for the active implementation task: `carlo/telegram.py::TelegramNotifier.queue_heartbeat`, `carlo/orchestrator.py::Orchestrator.run_next`
+- Advisor review of inherited validation failures: `carlo/orchestrator.py::ImplementationPipeline._escalate_work_package`, `carlo/validation_review.py::amend_validation_commands`
+- Approval and validation-only resumption: `carlo/api.py::_decide_validation_amendment`
 
 ## Project artifact delivery and unified planning
 
@@ -134,6 +153,24 @@ snapshots, so incompatible continuations require a new job/session.
 - Parent final validation gate: `carlo/orchestrator.py::ImplementationPipeline._validate`
 - Delivery contract and readiness gates: `carlo/planning.py::DeliveryContract`, `require_delivery`, `Planner.plan`; `carlo/api.py::approve_plan_revision`, `validate_task_proposal`
 - Retire Superpowers while preserving artifacts/history: `alembic/versions/c0d1e2f3a4b5_retire_superpowers.py`
+
+## Versioned downloads
+
+The planner declares exact files in `metadata.delivery.artifacts`; legacy and
+checkout-only plans keep an empty list. After the last technical slice and the
+parent's final validation, the pipeline archives those files against its verified
+checkpoint. Missing/invalid files block delivery with `delivery.failed` evidence.
+Only explicit regular files are copied, through no-follow directory descriptors;
+symlinks, hard links and special files are rejected. Private copies and SHA-256
+metadata survive subsequent builds. Publication events provide the authenticated,
+paginated Download catalog; no source directory is exposed over HTTP.
+
+- Contract: `carlo/planning.py::DeliveryArtifact`, `DeliveryContract`, `require_delivery`
+- Capture and immutable copies: `carlo/downloads.py::archive_delivery`, `_copy_artifacts`
+- Final execution/recovery hook: `carlo/orchestrator.py::ImplementationPipeline._publish_delivery`
+- Authenticated list/download: `carlo/api.py::list_downloads`, `download_artifact`
+- Explicit legacy-file import, without a validation claim: `carlo/api.py::import_download`
+- Manual integration commands: `carlo/actions.py::load_catalog` and `carlo/action_runner.py::ActionExecutor`; project definitions live in committed `carlo-actions.yaml`.
 
 ## Project file browsing
 
@@ -161,11 +198,13 @@ The implementation worker records Pi activity while preparing a child's technica
 - Event mapping: `carlo/api.py::_planning_activity`
 - Plan invocation: `carlo/planning.py::Planner.plan`
 
-## Technical replan and slice checkpoints
+## Replan instructions and slice checkpoints
+
+The parent and technical replan requests accept an optional planner note. The request event retains the note and the planner receives it with the existing replan context.
 
 The child task action stops the current attempt, queues a new technical plan from its approved feature, and restores the parent checkout to the last verified slice. Unverified edits are kept as a patch. A pending unapproved revision is superseded by the new plan. Each passing slice is committed before the next slice starts; file scope covers every slice of the child task.
 
-- Action and event: `carlo/api.py::replan_technical_task`
+- Actions and events: `carlo/api.py::replan_subtasks`, `carlo/api.py::replan_technical_task`
 - Restore and planner handoff: `carlo/orchestrator.py::ImplementationPipeline._restore_for_technical_replan`, `ImplementationPipeline._prepare_technical_plan`
 - Patch archive: `carlo/git.py::GitWorkspace.archive_and_restore`
 - Slice commit and scope: `carlo/orchestrator.py::ImplementationPipeline.run`
@@ -205,6 +244,7 @@ Profile effort and model capabilities determine Pi reasoning for every provider.
 - Catalog parsing: `carlo/model_providers.py::parse_openai_models`
 - Effective profile: `carlo/model_providers.py::resolve_agent_profile`
 - Pi model configuration: `carlo/pi_runtime.py::PiRuntimeSnapshotBuilder.materialize`
+- Large PNG reads on macOS: `../extensions/carlo-execution-guard.mjs::fullResolutionJpeg`
 
 ## Agent context limits
 
@@ -218,9 +258,15 @@ The model catalog or a model override supplies the context window; models withou
 
 ## Truncated model output
 
-A final assistant response with `stopReason: length` is incomplete, even when Pi exits successfully or the message has no text. The provider resumes the same persisted Pi session once, preserving prior tool results, working files and the remaining tool budget. This shares the existing single continuation allowance with context compaction. A second limit raises an explicit provider error before validation or slice advancement. The continuation is streamed as `output_limit_retry` activity.
+A final response with `stopReason: length` reached the per-response output
+limit and cannot advance a slice. Worker attempts preserve their checkout and
+can try one fresh, focused session. A repeat or a truncation after the soft
+tool budget goes through the existing Advisor policy for child tasks. Other Pi
+jobs retain the bounded continuation of their existing session.
 
 - Detection and bounded continuation: `carlo/provider.py::_final_output`, `PiProvider.run`
+- Worker recovery and Advisor handoff: `carlo/orchestrator.py::ImplementationPipeline.run`
+- Per-attempt evidence: `carlo/api.py::_attempt_view`, `carlo/model_usage.py::model_usage_event`
 - Execution activity: `carlo/orchestrator.py::ImplementationPipeline._pi_step_handler`
 - Regression coverage: `tests/test_provider.py::test_output_limit_continues_saved_work_before_returning_success`, `test_repeated_output_limit_raises_instead_of_returning_partial_success`
 

@@ -19,6 +19,27 @@ and include localized states, accessibility labels and verification in the same
 work packages. Apply the `carlo-runtime` language standard. If the project has no
 policy, clarify supported languages, detection and fallback before specifying it.
 
+## Containers, local integration and downloads
+
+Apply the shared project-delivery policy supplied by CARLO. Plan a production
+container build through each backend service's Makefile and a working Compose
+startup for the project's local stack; keep native client builds on their native
+toolchain. Include missing support in approved work. Resolve a project without
+containerized components with the user instead of inventing a fake service.
+Reuse committed carlo-actions.yaml commands for manual integration testing of
+the running instance and include the same checks in delivery.integration_commands
+and final validation_commands. Document startup, tested version, configuration,
+persistent data and nondestructive stop. Declare exact packaged downloadable
+files in delivery.artifacts (path and label), or [] for checkout-only delivery.
+
+## Test report planning
+
+For each task with test validations, include test reporting in the work
+package's verification commands. Specify the test cases or suite to record and,
+for graphical scenarios, name the checkpoints to capture. Reuse the runner's
+reporting support or include the missing wiring with the test implementation.
+Apply this to new plans and to the unfinished work in a replan.
+
 ## Clarify decisions before synthesis
 
 Map unresolved decisions as a design tree. Ask only about the current frontier:
