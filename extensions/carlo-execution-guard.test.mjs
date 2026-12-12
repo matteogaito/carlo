@@ -77,3 +77,30 @@ test("request diagnostics omit content and credentials", () => {
   assert.equal(data.params.model, "local");
   assert.deepEqual(data.params.chat_template_kwargs, { enable_thinking: false });
 });
+
+test("keeps small PNGs and converts large Pi reads to bounded JPEGs on macOS", {
+  skip: process.platform !== "darwin",
+}, async () => {
+  const handlers = {};
+  guard({ on(name, handler) { handlers[name] = handler; } });
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGNwaDjw//9/AA0BBH7Gyfh4AAAAAElFTkSuQmCC", "base64");
+  const readEvent = data => {
+    const image = { type: "image", mimeType: "image/png", data };
+    return { toolName: "read", content: [image], structuredContent: image };
+  };
+  assert.equal(await handlers.tool_result(readEvent(png.toString("base64"))), undefined);
+
+  const mirrored = readEvent(Buffer.concat([png, Buffer.alloc(2 * 1024 * 1024)]).toString("base64"));
+  assert.deepEqual(await handlers.tool_result(mirrored), { content: mirrored.content });
+
+  const large = Buffer.concat([png, Buffer.alloc(3 * 1024 * 1024)]).toString("base64");
+  const result = await handlers.tool_result(readEvent(large));
+  assert.equal(result.content[0].mimeType, "image/jpeg");
+  assert.equal(result.structuredContent, undefined);
+  assert.equal(Buffer.from(result.content[0].data, "base64").subarray(0, 3).toString("hex"), "ffd8ff");
+  assert.ok(Buffer.byteLength(JSON.stringify({ type: "tool_execution_end", result })) < 4 * 1024 * 1024);
+
+  const corrupt = await handlers.tool_result(readEvent("A".repeat(4 * 1024 * 1024)));
+  assert.equal(corrupt.content[0].type, "text");
+  assert.match(corrupt.content[0].text, /original image remains/);
+});
