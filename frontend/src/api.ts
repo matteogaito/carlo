@@ -38,6 +38,14 @@ export interface FeatureTask {
   interfaces: string[]
   constraints: string[]
   done_when: string[]
+  delivery?: TaskDelivery | null
+}
+
+interface TaskDelivery {
+  summary: string
+  commands: string[]
+  integration_commands?: string[]
+  artifacts: { path: string; label: string }[]
 }
 
 export interface PlannerProfile {
@@ -67,6 +75,7 @@ export interface Plan {
     title?: string
     description?: string
     key_points?: string[]
+    child_delivery?: TaskDelivery | null
     implementation_tasks?: (ImplementationTask | FeatureTask)[]
     technical_packages?: ImplementationTask[]
     technical_package_index?: number
@@ -102,6 +111,7 @@ export interface Task {
   status: TaskStatus
   stage: string
   updated_at: string
+  completed_at?: string
   priority: number
   version: number
   approved_plan_revision: number | null
@@ -506,6 +516,12 @@ export interface DownloadArtifact {
   url: string
 }
 
+export interface DiscoveryBinary {
+  platform: 'darwin-arm64' | 'linux-amd64' | 'windows-amd64'
+  name: string
+  url: string
+}
+
 export type TestReport = {
   cases: { name: string; status: string; duration?: string | number | null; detail: string }[]
   screenshots: { file: string; name: string; test: string | null }[]
@@ -515,6 +531,7 @@ export type TestReport = {
 export interface Api {
   importDownload(projectId: number, input: { task_id: string; path: string; label: string; instructions: string }): Promise<DownloadArtifact[]>
   listDownloads(projectId?: number, taskId?: string, before?: number): Promise<{ items: DownloadArtifact[]; next_before: number | null }>
+  listDiscoveryBinaries(): Promise<DiscoveryBinary[]>
   me(): Promise<User>
   login(username: string, password: string): Promise<User>
   logout(): Promise<void>
@@ -611,6 +628,7 @@ async function request<T>(path: string, init?: RequestInit, requireAuthenticatio
 }
 
 export const httpApi: Api = {
+  listDiscoveryBinaries: () => request('/api/downloads/carlo/discovery'),
   importDownload: (projectId, input) => request(`/api/projects/${projectId}/downloads`, { method: 'POST', body: JSON.stringify(input) }),
   listDownloads: (projectId, taskId, before) => {
     const query = new URLSearchParams()

@@ -8,9 +8,25 @@ from pathlib import Path
 from typing import Any
 
 from .agent_activity import configuration_id, public_metadata
-from .provider import ResolvedModel, ResolvedPiPackage
+from .config import Settings
+from .provider import PiProvider, ResolvedModel, ResolvedPiPackage
 
 _SAFE_SESSION_ID = re.compile(r"[A-Za-z0-9_.-]{1,200}\Z")
+
+
+def managed_pi_provider(settings: Settings, *, session_directory: str = "pi-sessions") -> PiProvider:
+    artifacts = Path(settings.artifact_root).resolve()
+    resources = artifacts / "pi-resources"
+    return PiProvider(
+        settings.pi_executable,
+        artifacts / session_directory,
+        runtime_builder=PiRuntimeSnapshotBuilder(artifacts / "pi-runtime"),
+        resource_root=resources,
+        managed_skills={"frontend-design": "skills/frontend-design"},
+        resource_manifest=resources / "revisions.json",
+        debug=settings.log_level == "DEBUG",
+        idle_timeout_seconds=settings.pi_idle_timeout_seconds,
+    )
 
 
 def _xcode_sandbox_paths(project: Path | None) -> tuple[list[str], list[str]]:

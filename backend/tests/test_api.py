@@ -892,6 +892,8 @@ async def test_task_stays_not_ready_until_plan_is_approved(tmp_path: Path) -> No
         )
     )
     provider.outputs = [
+        json.dumps({"question": "Use a compact or an airy login screen?"}),
+        json.dumps({"question": "Which delivery target should be checked?"}),
         planning_output(implementation_tasks=[{"title": "Incomplete", "prompt": "Legacy handoff"}]),
         provider.output,
     ]
@@ -958,8 +960,18 @@ async def test_task_stays_not_ready_until_plan_is_approved(tmp_path: Path) -> No
 
         plan_response = await client.post(f'/api/tasks/{task["id"]}/plan')
         assert plan_response.status_code == 200
-        assert len(provider.calls) == 2
-        assert "implementation_tasks" in provider.calls[1][1]
+        assert plan_response.json()["planning_question"]["text"] == "Use a compact or an airy login screen?"
+        answer_path = f'/api/tasks/{task["id"]}/plan/answer'
+        delivery_question = await client.post(answer_path, json={"answer": "Use the compact direction."})
+        assert delivery_question.json()["planning_question"]["text"] == "Which delivery target should be checked?"
+        plan_response = await client.post(answer_path, json={"answer": "Verify the checkout."})
+        assert plan_response.status_code == 200
+        assert len(provider.calls) == 4
+        final_instruction = provider.calls[-1][1]
+        assert "implementation_tasks" in final_instruction
+        assert "Add login" in final_instruction
+        assert "Use the compact direction." in final_instruction
+        assert "Verify the checkout." in final_instruction
         assert plan_response.json()["used_skills"] == ["carlo-planning"]
         planned = (await client.get(f'/api/tasks/{task["id"]}')).json()
         assert planned["stage"] == "awaiting_approval"
@@ -979,7 +991,7 @@ async def test_task_stays_not_ready_until_plan_is_approved(tmp_path: Path) -> No
             "tools": ["read", "grep", "find", "ls", "bash"],
         }
         activity = [event for event in planned["events"] if event["type"].startswith("planning.")]
-        assert sum(event["type"] == "planning.drafting" for event in activity) == 1
+        assert sum(event["type"] == "planning.drafting" for event in activity) == 3
         assert any(
             event["type"] == "planning.tool.started"
             and event["payload"] == {"tool": "read", "detail": "README.md"}
@@ -1698,4 +1710,16 @@ async def test_reorder_tasks_sets_priority_from_the_given_order(tmp_path: Path) 
 
         missing = await client.post("/api/tasks/reorder", json={"task_ids": ["CAR-1", "CAR-404"]})
         assert missing.status_code == 404
+
+        finished_at = datetime(2026, 12, 1, tzinfo=UTC)
+        async with factory() as session:
+            for task_id in ("CAR-1", "CAR-2"):
+                item = await session.get(Task, task_id)
+                item.status, item.stage = TaskStatus.DONE, TaskStage.COMPLETE
+            session.add(Event(task_id="CAR-1", type="execution.completed", created_at=finished_at))
+            await session.commit()
+        listed = {item["id"]: item for item in (await client.get("/api/tasks")).json()}
+        assert datetime.fromisoformat(listed["CAR-1"]["completed_at"]) == finished_at
+        assert listed["CAR-2"]["completed_at"] == listed["CAR-2"]["updated_at"]
+        assert "completed_at" not in listed["CAR-3"]
     await engine.dispose()

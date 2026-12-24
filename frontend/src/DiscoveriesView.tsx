@@ -332,6 +332,11 @@ function ProposalTree({ proposal, proposals, planning }: { proposal: DiscoveryPr
       {!!child.constraints.length && <p>{tr("discovery.constraints", { value: child.constraints.join(', ') })}</p>}
       <p>{tr("discovery.done_when", { value: child.done_when.join('; ') })}</p>
       {'verification' in child && <p>{tr("discovery.checks", { value: child.verification.commands.join(', ') })}</p>}
+      {'delivery' in child && child.delivery && <>
+        <p>{child.delivery.summary}</p>
+        <ul aria-label={t('downloads.title')}>{child.delivery.artifacts.map((artifact) => <li key={artifact.path}><code>{artifact.path}</code></li>)}</ul>
+        <p>{tr("discovery.checks", { value: [...child.delivery.commands, ...(child.delivery.integration_commands ?? [])].join(', ') })}</p>
+      </>}
     </details></li>)}</ol>
   </details>
 }

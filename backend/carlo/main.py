@@ -6,8 +6,7 @@ from .db import make_engine, make_session_factory
 from .maintenance import ensure_managed_pi_packages, ensure_pi_resources
 from .logging_config import configure_api_logging
 from .pi_packages import PiPackageManager
-from .pi_runtime import PiRuntimeSnapshotBuilder
-from .provider import PiProvider
+from .pi_runtime import managed_pi_provider
 
 settings = Settings.from_env()
 configure_api_logging(settings.log_level)
@@ -29,18 +28,7 @@ async def bootstrap_resources() -> None:
 
 app = create_app(
     session_factory,
-    PiProvider(
-        settings.pi_executable,
-        Path(settings.artifact_root) / "pi-sessions",
-        runtime_builder=PiRuntimeSnapshotBuilder(
-            Path(settings.artifact_root) / "pi-runtime"
-        ),
-        resource_root=resource_root,
-        managed_skills={"frontend-design": "skills/frontend-design"},
-        resource_manifest=resource_root / "revisions.json",
-        debug=settings.log_level == "DEBUG",
-        idle_timeout_seconds=settings.pi_idle_timeout_seconds,
-    ),
+    managed_pi_provider(settings),
     settings,
     resource_bootstrap=bootstrap_resources,
     package_manager=package_manager,

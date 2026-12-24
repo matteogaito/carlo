@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import hmac
 import json
 import os
@@ -48,6 +49,7 @@ from .model_providers import (
     REQUIRED_PROFILE_SKILLS,
     available_profile_packages,
     available_profile_skills,
+    required_profile_skills,
     calculate_compaction,
     context_pack_budget,
     implementation_planning_target,
@@ -60,7 +62,7 @@ from .model_providers import (
 from .domain import InvalidTransition, TaskStage, TaskStatus, transition
 from .git import parent_branch_name
 from .project_files import list_files as list_project_files, read_file as read_project_file
-from .downloads import DeliveryError, archive_delivery, archived_file, download_entries
+from .downloads import DISCOVERY_BUILD_NAMES, DeliveryError, archive_delivery, archived_file, discovery_binary, download_entries
 from .test_reports import (
     IMAGE_TYPES, PROJECT_REPORT_ARCHIVE, PROJECT_REPORT_PATH, read_report, report_directory,
     screenshot_file, snapshot_project_report,
@@ -158,6 +160,7 @@ class DiscoveryMessageCreate(BaseModel):
 
 class DiscoveryTaskCreate(BaseModel):
     proposal_ids: list[str] = []
+    review_tokens: dict[str, str] | None = None
 
 
 class PlanningAnswer(BaseModel):
@@ -403,6 +406,7 @@ async def _materialize_plan_subtasks(
         )
         child_metadata = {
             **plan.metadata_json,
+            "child_delivery": item.get("delivery"),
             "replan": False,
             "title": str(item["title"]),
             "description": str(item["objective"]),
@@ -548,7 +552,7 @@ def _require_feature_children(items: list[Any]) -> None:
         for item in items:
             FeatureTask.model_validate(item)
     except ValueError as error:
-        raise ValueError("parent plan requires feature-level children without file scopes") from error
+        raise ValueError("parent plan requires valid feature-level children and delivery declarations without file scopes") from error
 
 
 def validate_task_proposal(proposal: dict[str, Any], state: dict[str, Any] | None = None) -> tuple[PlanPayload | None, str | None]:
@@ -1011,6 +1015,21 @@ def create_app(
             raise HTTPException(422, str(error)) from error
         await session.commit()
         return download_entries(event, project.name, project.key, task.title)
+
+    @api.get("/downloads/carlo/discovery")
+    async def list_discovery_binaries() -> list[dict[str, str]]:
+        return [
+            {"platform": platform, "name": binary.name, "url": f"/api/downloads/carlo/discovery/{platform}"}
+            for platform in DISCOVERY_BUILD_NAMES
+            if (binary := discovery_binary(platform)) is not None
+        ]
+
+    @api.get("/downloads/carlo/discovery/{platform}")
+    async def download_discovery_binary(platform: str) -> Response:
+        if (binary := discovery_binary(platform)) is None:
+            raise HTTPException(404, "Discovery binary not found")
+        return FileResponse(binary, filename=binary.name, media_type="application/octet-stream",
+                            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
     @api.get("/downloads/{delivery_id}/{file_id}")
     async def download_artifact(
@@ -2217,6 +2236,10 @@ def create_app(
         selected = set(payload.proposal_ids) if payload.proposal_ids else set(by_id)
         if not selected.issubset(by_id):
             raise HTTPException(422, "unknown task proposal")
+        if payload.review_tokens is not None and payload.review_tokens != {
+            proposal_id: _discovery_review_token(by_id[proposal_id]) for proposal_id in selected
+        }:
+            raise HTTPException(409, "proposal changed since review; review the plan again")
         # Accept legacy title references only when unambiguous; new proposals use stable IDs.
         by_title = {str(item.get("title")): item for item in proposals
                     if sum(other.get("title") == item.get("title") for other in proposals) == 1}
@@ -2491,7 +2514,22 @@ def create_app(
                 select(Task).order_by(Task.priority.desc(), Task.created_at, Task.id)
             )
         ).unique().all()
-        return [await _task_view(session, task) for task in tasks]
+        done_ids = [task.id for task in tasks if task.status == TaskStatus.DONE]
+        completions = {}
+        if done_ids:
+            completions = dict((await session.execute(
+                select(Event.task_id, func.max(Event.created_at)).where(
+                    Event.task_id.in_(done_ids),
+                    Event.type.in_(("execution.completed", "subtasks.completed")),
+                ).group_by(Event.task_id)
+            )).tuples().all())
+        views = []
+        for task in tasks:
+            view = await _task_view(session, task)
+            if task.status == TaskStatus.DONE:
+                view["completed_at"] = completions.get(task.id, task.updated_at).isoformat()
+            views.append(view)
+        return views
 
     @api.post("/tasks/reorder")
     async def reorder_tasks(
@@ -2816,14 +2854,25 @@ def create_app(
             raise HTTPException(409, "task is not waiting for a planning answer")
         question = task.planning_question["text"]
         task.planning_question = None
+        task.planning_session_id = task.planning_session_id or f"{task.id}-plan"
         task.version += 1
-        session.add(Event(task=task, type="planning.answer", payload={"question": question}))
+        session.add(Event(task=task, type="planning.answer", payload={
+            "question": question, "answer": payload.answer, "session_id": task.planning_session_id,
+        }))
         await session.commit()
+        answers = await session.scalars(select(Event.payload).where(
+            Event.task_id == task.id,
+            Event.type == "planning.answer",
+            Event.payload["session_id"].astext == task.planning_session_id,
+        ).order_by(Event.sequence))
+        conversation = [{"question": item["question"], "answer": item["answer"]} for item in answers]
         try:
             return await continue_planning(
                 task,
                 session,
-                f"The user answered your planning question.\nQuestion: {question}\nAnswer: {payload.answer}\nContinue repository analysis. Ask one further high-impact question if necessary; otherwise return the complete plan JSON.",
+                f"{_planning_instruction(task)}\n\nPlanning questions and user answers, oldest first:\n"
+                f"{json.dumps(conversation, ensure_ascii=False)}\n"
+                "Respect the settled answers. Ask one further high-impact question only if needed.",
             )
         except HTTPException as error:
             if task.planning_session_id and "-replan-" in task.planning_session_id:
@@ -3421,8 +3470,7 @@ async def _profile(session: AsyncSession, name: str) -> AgentProfileRecord:
             effort=None,
             available_model_id=None,
             permissions={},
-            default_skills=list(REQUIRED_PROFILE_SKILLS.get(name, ()))
-            + (["frontend-design"] if name == "plan" else []),
+            default_skills=list(REQUIRED_PROFILE_SKILLS.get(name, ())),
             default_packages=[],
         )
         session.add(profile)
@@ -3615,7 +3663,7 @@ def _profile_view(
         "permissions": profile.permissions,
         "default_skills": profile.default_skills,
         "default_packages": profile.default_packages,
-        "required_skills": list(REQUIRED_PROFILE_SKILLS.get(profile.name, ())),
+        "required_skills": list(required_profile_skills(profile.name)),
         "context_policy": profile.context_policy,
         "execution_policy": profile.execution_policy or {},
         "active": profile.active,
@@ -3655,9 +3703,7 @@ def _skill_catalog(revisions: dict[str, str] | None = None) -> list[dict[str, An
             "source": "carlo" if name in bundled else "managed",
             "revision": revisions.get(name),
             "required_profiles": sorted(
-                profile
-                for profile, required in REQUIRED_PROFILE_SKILLS.items()
-                if name in required
+                profile for profile, required in REQUIRED_PROFILE_SKILLS.items() if name in required
             ),
         }
         for name in sorted(available_profile_skills())
@@ -4134,6 +4180,11 @@ def _artifact_tail(path_value: str | None, root: Path, limit: int) -> str | None
         return artifact.read().decode(errors="replace")
 
 
+def _discovery_review_token(proposal: dict[str, Any]) -> str:
+    reviewed = [proposal.get("draft_source"), proposal.get("plan_draft")]
+    return hashlib.sha256(json.dumps(reviewed, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 async def _discovery_view(
     session: AsyncSession, discovery: Discovery, detail: bool = True
 ) -> dict[str, Any]:
@@ -4162,6 +4213,11 @@ async def _discovery_view(
         },
     }
     if detail:
+        view["review_tokens"] = {
+            proposal["id"]: _discovery_review_token(proposal)
+            for proposal in discovery.state.get("task_proposals", [])
+            if isinstance(proposal, dict) and isinstance(proposal.get("id"), str)
+        }
         messages = (
             await session.scalars(
                 select(DiscoveryMessage)

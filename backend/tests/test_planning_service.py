@@ -33,6 +33,7 @@ async def test_planner_uses_same_contract_for_task_and_discovery():
     discovery = await planner.plan(PlanningRequest(project, "One", "Deliver one", "discovery-plan", handoff="Decision: use API"))
     assert direct == discovery == valid
     assert all("Inspect the repository" in call[1] for call in provider.calls)
+    assert all("Awesome DESIGN.md" in call[1] for call in provider.calls)
     assert "Decision: use API" in provider.calls[1][1]
 
     provider.output = json.dumps({"question": "Which format?"})
@@ -103,6 +104,7 @@ async def test_technical_planner_uses_current_checkout_and_requires_a_complete_p
     assert result == technical
     assert provider.calls[0][2] == str(tmp_path)
     assert "Parent brief and verified predecessor contract" in provider.calls[0][1]
+    assert "Awesome DESIGN.md" not in provider.calls[0][1]
 
 
 @pytest.mark.asyncio

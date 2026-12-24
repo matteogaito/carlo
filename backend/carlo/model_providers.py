@@ -32,9 +32,13 @@ MANAGED_PROFILE_PACKAGES = ("ponytail",)
 DEFAULT_PROFILE_PACKAGES = MANAGED_PROFILE_PACKAGES
 MANAGED_PROFILE_SKILLS = ("frontend-design",)
 GLOBAL_PROFILE_SKILLS = ("carlo-runtime",)
+COMPLETE_PROFILE = "complete"
+READ_ONLY_TOOLS = ("read", "grep", "find", "ls")
+IMPLEMENTATION_TOOLS = ("read", "bash", "edit", "write", "grep", "find", "ls")
 REQUIRED_PROFILE_SKILLS: dict[str, tuple[str, ...]] = {
     "plan": ("carlo-planning",),
     "technical-plan": ("carlo-planning",),
+    COMPLETE_PROFILE: (*GLOBAL_PROFILE_SKILLS, "carlo-planning"),
 }
 
 
@@ -44,6 +48,10 @@ def available_profile_skills() -> set[str]:
         for path in (Path(__file__).resolve().parents[2] / "skills").glob("*/SKILL.md")
     }
     return bundled | set(MANAGED_PROFILE_SKILLS)
+
+
+def required_profile_skills(name: str) -> tuple[str, ...]:
+    return REQUIRED_PROFILE_SKILLS.get(name, ())
 
 
 def available_profile_packages() -> set[str]:
@@ -176,7 +184,7 @@ async def resolve_agent_profile(
     cipher: "CredentialCipher | None",
     *,
     extra_skills: tuple[str, ...] = (),
-    default_tools: tuple[str, ...] = ("read", "grep", "find", "ls"),
+    default_tools: tuple[str, ...] = READ_ONLY_TOOLS,
     workflow_skill: str | None = None,
 ) -> Any:
     from .provider import AgentProfile, ResolvedModel, ResolvedPiPackage
@@ -245,7 +253,7 @@ async def resolve_agent_profile(
                 *(
                     (workflow_skill,)
                     if workflow_skill
-                    else REQUIRED_PROFILE_SKILLS.get(record.name, ())
+                    else required_profile_skills(record.name)
                 ),
                 *configured_skills,
             )

@@ -18,7 +18,9 @@ from .model_providers import (
     model_runtime_evidence,
     resolve_agent_profile,
 )
-from .provider import AgentProfile, CodingAgentProvider, ConversationEvent, ConversationSession, ProviderError
+from .provider import (
+    VISUAL_DESIGN_PROMPT, AgentProfile, CodingAgentProvider, ConversationEvent, ConversationSession, ProviderError,
+)
 from .api import _queue_fix_proposal_fix_request, validate_fix_proposal, validate_task_proposal
 from .planning import Planner, PlanningQuestion, PlanningRequest, proposal_source
 from .model_usage import record_discovery_usage
@@ -235,6 +237,8 @@ class DiscoveryRuntime:
                     f"rispondere:\n{paths}"
                 )
             prompt = f"{memory}\n\n# User message\n{message}"
+            if not is_rework:
+                prompt = f"{VISUAL_DESIGN_PROMPT.read_text()}\n\n{prompt}"
             events = live.session.prompt(prompt)
             async for event in _events_with_idle_timeout(events):
                 if event.type in {"agent.selected", "agent.execution_completed", "agent.execution_failed"}:

@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+
+export PATH="${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin:$HOME/.local/bin"
+exec "$HOME/.local/lib/carlo/scripts/carlo-service.sh" pi-run "$@"

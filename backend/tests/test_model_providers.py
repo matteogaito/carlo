@@ -543,16 +543,18 @@ async def test_agent_profile_resolution_uses_concrete_model_and_task_override(
             default_packages=["ponytail"],
             default_skills=["carlo-ui-design"],
         )
+        complete_profile = models.AgentProfile(name="complete", provider="pi")
         runtime = await session.get(models.PiRuntimeSettings, 1)
         if runtime is None:
             runtime = models.PiRuntimeSettings(id=1)
             session.add(runtime)
         runtime.default_packages = ["ponytail"]
         runtime.default_skills = ["frontend-design"]
-        session.add_all([provider, default, override, profile, plan_profile])
+        session.add_all([provider, default, override, profile, plan_profile, complete_profile])
         await session.flush()
         profile.available_model_id = default.id
         plan_profile.available_model_id = default.id
+        complete_profile.available_model_id = default.id
         await session.flush()
 
         resolved = await module.resolve_agent_profile(session, profile, cipher)
@@ -560,6 +562,11 @@ async def test_agent_profile_resolution_uses_concrete_model_and_task_override(
         await session.flush()
         task_resolved = await module.resolve_agent_profile(session, profile, cipher)
         plan_resolved = await module.resolve_agent_profile(session, plan_profile, cipher)
+        complete_resolved = await module.resolve_agent_profile(
+            session, complete_profile, cipher, default_tools=module.IMPLEMENTATION_TOOLS,
+        )
+        complete_profile.default_skills = ["carlo-ui-design"]
+        customized_complete = await module.resolve_agent_profile(session, complete_profile, cipher)
         discovery_resolved = await module.resolve_agent_profile(
             session,
             plan_profile,
@@ -592,7 +599,18 @@ async def test_agent_profile_resolution_uses_concrete_model_and_task_override(
         assert resolved.skills[0] == "carlo-runtime"
         assert resolved.packages == ("ponytail",)
         assert plan_resolved.packages == ("ponytail",)
+        assert complete_resolved.skills == ("carlo-runtime", "carlo-planning", "frontend-design")
+        assert customized_complete.skills == (*complete_resolved.skills, "carlo-ui-design")
+        assert complete_resolved.tools == module.IMPLEMENTATION_TOOLS
+        assert complete_resolved.packages == ("ponytail",)
         assert discovery_resolved.packages == ("ponytail",)
+        runtime.default_skills = []
+        default_implementation = await module.resolve_agent_profile(session, profile, cipher)
+        visual_implementation = await module.resolve_agent_profile(
+            session, profile, cipher, extra_skills=("frontend-design",),
+        )
+        assert "frontend-design" not in default_implementation.skills
+        assert "frontend-design" in visual_implementation.skills
     assert historical.packages == ("ponytail",)
     assert "ponytail" not in historical.skills
 

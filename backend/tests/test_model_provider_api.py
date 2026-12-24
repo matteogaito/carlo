@@ -749,7 +749,10 @@ async def test_agent_profiles_select_known_skills_and_keep_core_skills(
     skills = {item["name"]: item for item in catalog.json()}
     assert skills["carlo-ui-design"]["source"] == "carlo"
     assert skills["frontend-design"]["source"] == "managed"
-    assert skills["carlo-planning"]["required_profiles"] == ["plan", "technical-plan"]
+    assert skills["frontend-design"]["required_profiles"] == []
+    assert skills["carlo-planning"]["required_profiles"] == ["complete", "plan", "technical-plan"]
+    assert skills["carlo-runtime"]["required_profiles"] == ["complete"]
+    assert skills["carlo-rework"]["required_profiles"] == []
     assert {item["name"] for item in packages.json()} == {"ponytail"}
     assert defaults.json()["default_packages"] == ["ponytail"]
     assert saved_defaults.json()["default_skills"] == ["carlo-ui-design"]

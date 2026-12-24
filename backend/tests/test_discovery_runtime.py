@@ -130,7 +130,8 @@ class Session:
     session_id = "discovery-test"
 
     async def prompt(self, message):
-        assert "Investigate imports" in message
+        assert "Awesome DESIGN.md" in message
+        assert "# User message\nInvestigate imports" in message
         yield ConversationEvent("tool_execution_start", {"toolName": "read", "args": {"path": "src/ingest.py"}})
         yield ConversationEvent("tool_execution_end", {"toolName": "read", "result": "source"})
         yield ConversationEvent("message_update", {"delta": "Use the ingestion service."})
@@ -191,7 +192,8 @@ async def test_discovery_candidates_use_canonical_planner_and_keep_unchanged_dra
         await connection.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     key = f"PLAN{uuid4().hex[:6].upper()}"
-    state = {"summary": "Implement API and UI", "findings": ["api.py owns API"], "decisions": ["API first"],
+    visual_choice = "User chose an image-led UI with quiet controls, inspired by Airbnb."
+    state = {"summary": "Implement API and UI", "findings": ["api.py owns API"], "decisions": ["API first", visual_choice],
              "task_proposals": [
                  {"id": "api", "title": "API", "megaprompt": "Build API", "depends_on": []},
                  {"id": "ui", "title": "UI", "megaprompt": "Build UI", "depends_on": ["api"]},
@@ -233,6 +235,7 @@ async def test_discovery_candidates_use_canonical_planner_and_keep_unchanged_dra
         usage = (await session.scalars(select(Event).where(Event.discovery_id == discovery_id, Event.type == "model.usage"))).all()
         assert sorted(event.payload['proposal_id'] for event in usage) == ['api', 'ui']
         assert all(call[0].name == "plan" for call in provider.calls)
+        assert visual_choice in provider.calls[1][1].split("Planning handoff:", 1)[1]
         old_ui_source = proposals[1]["draft_source"]
         proposals[0]["megaprompt"] = "Build a revised API"
         discovery.state = {**discovery.state, "task_proposals": proposals}
@@ -387,6 +390,7 @@ class ReworkSession(Session):
     async def prompt(self, message):
         assert "Failed task" in message
         assert "Missing empty case" in message
+        assert "Awesome DESIGN.md" not in message
         yield ConversationEvent("model.usage", {
             "usage_key": "rework-response:1", "recorded_at": "2026-11-14T22:00:00+00:00",
             "profile": "escalation", "model": "expert", "cost_usd": "0.02",

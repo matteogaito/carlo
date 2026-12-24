@@ -1,7 +1,7 @@
 UV_CACHE_DIR ?= /tmp/carlo-uv-cache
 export UV_CACHE_DIR
 
-.PHONY: install migrate bootstrap-admin build prod-check prod-api api worker ui test deploy status logs stop undeploy mac-check
+.PHONY: install migrate bootstrap-admin build prod-check prod-api api worker ui test deploy status logs stop undeploy mac-check discovery-cli
 
 install:
 	cd backend && uv sync
@@ -15,6 +15,12 @@ bootstrap-admin:
 
 build:
 	cd frontend && npm run build
+
+discovery-cli:
+	mkdir -p dist/carlo-discovery
+	CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go -C cli/discovery build -trimpath -o ../../dist/carlo-discovery/carlo-discovery-darwin-arm64 .
+	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C cli/discovery build -trimpath -o ../../dist/carlo-discovery/carlo-discovery-linux-amd64 .
+	CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go -C cli/discovery build -trimpath -o ../../dist/carlo-discovery/carlo-discovery-windows-amd64.exe .
 
 prod-check:
 	cd backend && uv run python -m carlo.production

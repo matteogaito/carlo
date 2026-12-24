@@ -1,6 +1,7 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import type { Api, DownloadArtifact, Event, Project, Task } from './api'
 import { date, getLocale, t, useLocale } from './i18n'
+import { CarloDownloads } from './CarloDownloads'
 
 export function DownloadsView({ api, projects, tasks = [], event }: { api: Api; projects: Project[]; tasks?: Task[]; event: Event | null }) {
   useLocale()
@@ -71,6 +72,7 @@ export function DownloadsView({ api, projects, tasks = [], event }: { api: Api; 
       <div><h1>{t('downloads.title')}</h1><p>{t('downloads.description')}</p></div>
       <button disabled={loading} onClick={() => setRefresh(current => current + 1)}>{t('downloads.refresh')}</button>
     </header>
+    <CarloDownloads api={api} refresh={refresh} />
     <div className="downloads-filters">
       <label>{t('downloads.filter_project')}<select value={projectId || ''} onChange={event => setProjectId(Number(event.target.value) || undefined)}>
         <option value="">{t('downloads.all_projects')}</option>

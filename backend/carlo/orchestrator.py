@@ -37,6 +37,7 @@ from .models import (
 from .model_providers import (
     CompactionTokens,
     CredentialCipher,
+    IMPLEMENTATION_TOOLS,
     context_pack_budget,
     implementation_planning_target,
     model_runtime_evidence,
@@ -643,7 +644,7 @@ class ImplementationPipeline:
                 )
                 if next_plan is not None:
                     return await self.run(task_id, [])
-                await self._publish_delivery(task, worktree, checkpoint)
+                await self._publish_delivery(task, plan, worktree, checkpoint)
                 return "validated"
             if interrupted.outcome is None and interrupted.progress.get(AMENDMENT):
                 await self._finish_attempt(task_id, interrupted.id, "validation_failed", None, None, recovered)
@@ -981,7 +982,7 @@ class ImplementationPipeline:
                     return await self.run(task_id, [])
                 if meter is not None:
                     await self._record_session_metrics(task_id, current_number, meter.summary("done"))
-                await self._publish_delivery(task, worktree, checkpoint)
+                await self._publish_delivery(task, plan, worktree, checkpoint)
                 return "validated"
 
             diff_hash = await workspace.diff_hash(worktree, base_ref=comparison_base)
@@ -1055,32 +1056,33 @@ class ImplementationPipeline:
                     await session.commit()
         return "failed"
 
-    async def _publish_delivery(self, task: Task, worktree: Checkout, checkpoint: str) -> None:
+    async def _publish_delivery(self, task: Task, plan: PlanRevision, worktree: Checkout, checkpoint: str) -> None:
         async with self.session_factory() as session:
-            owner = await session.get(Task, task.parent_task_id or task.id)
-            if owner is None:
-                raise DeliveryError("delivery task is missing")
+            deliveries = [(task, plan.metadata_json.get("delivery"))]
             if task.parent_task_id:
-                unfinished = await session.scalar(select(func.count(Task.id)).where(
-                    Task.parent_task_id == owner.id, Task.id != task.id,
+                deliveries = [(task, plan.metadata_json.get("child_delivery"))]
+                parent = await session.get(Task, task.parent_task_id)
+                if parent is None:
+                    raise DeliveryError("delivery task is missing")
+                unfinished = await session.scalar(select(Task.id).where(
+                    Task.parent_task_id == parent.id, Task.id != task.id,
                     Task.superseded_at.is_(None), Task.status != TaskStatus.DONE,
-                ))
-                if unfinished:
-                    return
-            plan = await session.scalar(select(PlanRevision).where(
-                PlanRevision.task_id == owner.id, PlanRevision.revision == owner.approved_plan_revision,
-            ))
-            raw = plan.metadata_json.get("delivery") if plan else None
-            if not raw:
-                return
-            try:
-                await archive_delivery(session, owner, worktree.path, self.artifact_root,
-                                       checkpoint, DeliveryContract.model_validate(raw))
-            except DeliveryError as error:
-                session.add(Event(task_id=task.id, type="delivery.failed", payload={"reason": str(error)}))
+                ).limit(1))
+                if unfinished is None:
+                    if parent_plan := await final_parent_plan(session, task, plan):
+                        deliveries.append((parent, parent_plan.metadata_json.get("delivery")))
+            for owner, raw in deliveries:
+                if not raw:
+                    continue
+                try:
+                    await archive_delivery(session, owner, worktree.path, self.artifact_root,
+                                           checkpoint, DeliveryContract.model_validate(raw))
+                except DeliveryError as error:
+                    session.add(Event(task_id=task.id, type="delivery.failed",
+                                      payload={"reason": str(error), "delivery_task_id": owner.id}))
+                    await session.commit()
+                    raise
                 await session.commit()
-                raise
-            await session.commit()
 
     async def _restore_for_technical_replan(
         self, task: Task, workspace: GitWorkspace, worktree: Checkout, base_ref: str | None,
@@ -1822,7 +1824,7 @@ class ImplementationPipeline:
                 record,
                 self.credential_cipher,
                 extra_skills=extra_skills,
-                default_tools=("read", "bash", "edit", "write", "grep", "find", "ls"),
+                default_tools=IMPLEMENTATION_TOOLS,
             )
 
     async def _record_model_runtime(
@@ -1964,6 +1966,11 @@ class ImplementationPipeline:
         else:
             packages = plan.metadata_json.get("implementation_tasks") or []
             commands = list(packages[0].get("verification", {}).get("commands", [])) if len(packages) == 1 else []
+            slices = plan.metadata_json.get("technical_packages") or []
+            if plan.metadata_json.get("technical_package_index", 0) >= len(slices) - 1:
+                if raw := plan.metadata_json.get("child_delivery"):
+                    delivery = DeliveryContract.model_validate(raw)
+                    commands += delivery.commands + delivery.integration_commands
             async with self.session_factory() as session:
                 parent_plan = await final_parent_plan(session, task, plan)
             if parent_plan:

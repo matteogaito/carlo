@@ -149,6 +149,7 @@ snapshots, so incompatible continuations require a new job/session.
 
 - Shared launch policy and snapshot identity: `carlo/provider.py::PROJECT_DELIVERY_PROMPT`, `PiProvider._profile_arguments`, `PiProvider._execution_configuration`
 - Agent policy: `../prompts/project-delivery.md`
+- Visual direction for Discovery, feature planning, and interactive Complete: `../prompts/visual-design.md`, `carlo/discovery_runtime.py::DiscoveryRuntime._run`, `carlo/planning.py::Planner.plan`, `carlo/provider.py::PiProvider._execution_configuration`
 - Unified planning and MIT attribution: `../skills/carlo-planning/SKILL.md`, `../skills/carlo-planning/NOTICE`
 - Parent final validation gate: `carlo/orchestrator.py::ImplementationPipeline._validate`
 - Delivery contract and readiness gates: `carlo/planning.py::DeliveryContract`, `require_delivery`, `Planner.plan`; `carlo/api.py::approve_plan_revision`, `validate_task_proposal`

@@ -114,12 +114,22 @@ actually used by its Pi session.
 
 ## Project delivery and planning
 
+For a new app or website, or a substantial redesign, Discovery and feature
+planning check the project's design documentation and existing UI. When the
+visual direction is open, Carlo proposes two or three options with links to
+screenshots or previews and asks which to use. It records the choice in the
+Brief and the applicable work's visual acceptance criteria. For a durable
+direction, implementation updates the project's `DESIGN.md` or equivalent.
+`frontend-design` is selected by plans that implement a visual design and can
+also be enabled for an individual agent in Settings. Interactive Pi under
+`--as complete` uses the same [visual design policy](../prompts/visual-design.md).
+
 Before proposing a feature for implementation, Discovery searches project
 Markdown for delivery instructions in the README, relevant docs, project
-instructions, or `DELIVERY.md`. No particular filename is required. If no Markdown establishes
-the procedure, Discovery asks the user and records the answer before proposing
-a ready Task. Scripts inform recommendations for the user to confirm. Direct
-feature planning asks through the same existing planning-question channel.
+instructions, or `DELIVERY.md`. No particular filename is required. CARLO applies
+the shared local delivery defaults where the target and procedure are clear.
+When a consequential choice remains, Discovery or direct feature planning asks
+through the existing question channel and records the answer before approval.
 
 Every new feature plan declares its delivery procedure, prerequisites, evidence,
 outputs and runnable checks in `metadata.delivery`. Include its checks in final
@@ -129,6 +139,12 @@ delivery contract. Old unapproved plans need a complete replan.
 See [CARLO's delivery procedure](../DELIVERY.md).
 
 ### Local integration and Download
+
+New plans for runnable projects include a root Makefile with documented entry
+points for help, build, test and first run, reusing existing equivalents. When
+there is a locally usable package, the plan includes a packaging target, a
+Download artifact and first-use instructions. Checkout-only plans explain how to
+try the delivered work from source.
 
 CARLO's shared agent policy requires a Makefile production-container build for
 each backend service and a working Compose setup for the project's local stack.
@@ -156,6 +172,12 @@ them in the authenticated Download tab. Later builds cannot overwrite those
 copies. A missing file blocks delivery with an explicit reason. Directories must
 be packaged first. Use regular files with visible names. Legacy and checkout-only
 plans use an empty artifact list.
+A child that produces a downloadable package can declare its own `delivery` in
+the approved feature plan. CARLO runs those build and verification commands on
+the child's final technical slice and archives the verified files under the
+child's task ID. The parent can still declare a package built during final
+integration.
+
 Downloads remain associated with their task history. Deleting that history removes
 the catalog entry. No expiry or automatic archive deletion is configured.
 Existing files can also be explicitly imported from the Download page by choosing
@@ -271,6 +293,62 @@ systemd lingering, configured separately by the machine administrator.
 
 Undeploying stops and removes only the service definitions. Application files,
 configuration, PostgreSQL data, artifacts, and logs are preserved.
+
+### Carlo Discovery in a terminal
+
+Open **Download → Carlo → Discovery** to get the binary for macOS Apple
+Silicon, Linux x86-64 or Windows x86-64. The page highlights a matching build
+when it recognizes the browser's platform. The other binaries remain available.
+
+On macOS or Linux, rename the binary to `carlo-discovery` and give it execute
+permission with `chmod +x carlo-discovery`. On Windows run the downloaded
+`.exe` from PowerShell or Command Prompt. Use Carlo's usual server URL:
+
+```bash
+./carlo-discovery --server https://carlo.example --project DIMMELA
+./carlo-discovery --server https://carlo.example --resume 42
+```
+
+Sign in with the same account as the web UI. The session cookie stays in the
+process's memory. `/list` lists saved Discoveries, `/list all` includes every
+project, and `/open 42` opens the saved conversation with its history.
+`/new DIMMELA` starts a new conversation. `/plan` lists proposals and
+`/plan ID` shows their details. `/queue ID` shows the plan before asking for
+confirmation. You can pass multiple proposal IDs to review and queue them
+together. The server worker runs approved tasks even after the client exits.
+Use `/stop` to interrupt a Discovery turn.
+
+Build the three standalone binaries with `make discovery-cli`. The output is
+under `dist/carlo-discovery/`. `make deploy` copies any built binaries into
+the server installation for the authenticated Download page.
+
+### Manual Pi over SSH
+
+`make deploy` installs `~/.local/bin/carlo-pi-run` for the deployment user.
+To open Pi over SSH, allocate a terminal:
+
+```bash
+ssh -t carlo@<carlo-host> '~/.local/bin/carlo-pi-run --as implementation --project DIMMELA'
+```
+
+Use `--as complete` to plan, edit, and run tests in one interactive session.
+The profile loads `carlo-planning`, `carlo-runtime`, global defaults, and the skills
+and packages selected under **Settings → Coding agents → complete**. It starts with
+the Planning model and the Implementation tools. The model and reasoning are
+configurable in Settings.
+
+`--project` accepts a registered project key or a Git checkout root such as
+`~/Projects/dimme.la`. Relative paths are resolved from the current directory.
+The profile defaults to `implementation`. The command uses the selected profile's
+model and credentials, reasoning, context settings, tools, skills, installed
+packages and sandbox. Manual sessions use their own transcript directory and
+apply the tool-call limit per prompt. Profiles with a per-job cost cap require
+a CARLO job.
+
+The terminal edits the checkout you choose. During a manual session in the
+registered checkout, the worker waits before executing another implementation
+job. Use a separate Git worktree for concurrent work. The terminal does not
+create a CARLO task or run its validation and delivery pipeline.
 
 ### macOS permissions for app builds and UI tests
 

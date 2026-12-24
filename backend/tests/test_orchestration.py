@@ -147,6 +147,70 @@ async def test_parent_start_preserves_current_code_and_warning_history(tmp_path:
 
 
 @pytest.mark.asyncio
+async def test_packaging_child_publishes_to_downloads_before_later_tasks(tmp_path: Path) -> None:
+    from carlo.api import approve_plan_revision
+    from carlo.downloads import DeliveryError, archived_file, download_entries
+
+    repository = repository_at(tmp_path / "repo")
+    engine, factory = await empty_orchestration_store()
+    build = "printf package > App.zip"
+    check = "test -s App.zip"
+    delivery = {**delivery_contract(build, check), "artifacts": [{"path": "App.zip", "label": "App"}]}
+    features = [
+        {"id": "package", "title": "Package", "position": 0, "objective": "Build App.zip",
+         "done_when": ["App.zip can be downloaded"], "delivery": delivery},
+        {"id": "followup", "title": "Follow-up", "position": 1, "objective": "Finish",
+         "done_when": ["Verified integration"]},
+    ]
+    async with factory() as session:
+        project = Project(name="Test", key="TST", repository_path=str(repository), next_task_sequence=2)
+        parent = Task(id="TST-1", project=project, sequence=1, title="Parent", goal="Build",
+                      status=TaskStatus.NOT_READY, stage=TaskStage.AWAITING_APPROVAL)
+        plan = PlanRevision(task=parent, revision=1, brief_markdown="Brief", plan_markdown="Plan", metadata_json={
+            "implementation_tasks": features, "delivery": delivery_contract("test -f README.md"),
+            "validation_commands": ["test -f README.md"],
+        })
+        session.add_all([project, parent, plan])
+        await session.flush()
+        child, later = await approve_plan_revision(session, parent, plan)
+        await session.flush()
+        child_plan = await session.scalar(select(PlanRevision).where(PlanRevision.task_id == child.id))
+        assert child_plan.metadata_json["child_delivery"] == delivery
+        attempt = Attempt(task_id=child.id, number=1, instruction="Package")
+        session.add(attempt)
+        await session.commit()
+
+    pipeline = ImplementationPipeline(factory, object(), tmp_path / "archives")
+    checkout = Checkout("main", repository)
+    checkpoint = git(repository, "rev-parse", "HEAD")
+    local_check = {"verification": {"commands": ["test -f README.md"]}}
+    child_plan.metadata_json = {
+        **child_plan.metadata_json, "implementation_tasks": [local_check],
+        "technical_packages": [local_check, local_check], "technical_package_index": 0,
+    }
+    initial = await pipeline._validate(child, child_plan, checkout, attempt.id, 1)
+    assert initial.passed and not (repository / "App.zip").exists()
+    with pytest.raises(DeliveryError, match="App.zip"):
+        await pipeline._publish_delivery(child, child_plan, checkout, checkpoint)
+    child_plan.metadata_json["technical_package_index"] = 1
+    validated = await pipeline._validate(child, child_plan, checkout, attempt.id, 2)
+    assert validated.passed
+    await pipeline._publish_delivery(child, child_plan, checkout, checkpoint)
+    (repository / "App.zip").write_text("changed")
+    await pipeline._publish_delivery(child, child_plan, checkout, checkpoint)
+
+    async with factory() as session:
+        event, = (await session.scalars(select(Event).where(Event.type == "delivery.published"))).all()
+        download, = download_entries(event, project.name, project.key, child.title)
+        assert download["task_id"] == child.id
+        assert download["commit_sha"] == checkpoint and download["verified"]
+        assert (await session.get(Task, later.id)).status == TaskStatus.READY
+        archive, name = archived_file(pipeline.artifact_root, event, download["id"])
+        assert name == "App.zip" and archive.read_text() == "package"
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_last_child_runs_local_and_parent_integration_checks(tmp_path: Path) -> None:
     init_validation_repository(tmp_path)
     engine, factory = await empty_orchestration_store()

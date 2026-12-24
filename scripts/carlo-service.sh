@@ -29,6 +29,15 @@ fi
 export CARLO_ARTIFACT_ROOT="${CARLO_ARTIFACT_ROOT:-$STATE_ROOT/artifacts}"
 export CARLO_FRONTEND_DIST="$INSTALL_ROOT/frontend/dist"
 
+if [[ "${1:-}" == pi-run ]]; then
+    shift
+    if [[ "$CARLO_ARTIFACT_ROOT" != /* ]]; then
+        export CARLO_ARTIFACT_ROOT="$INSTALL_ROOT/backend/$CARLO_ARTIFACT_ROOT"
+    fi
+    export PYTHONPATH="$INSTALL_ROOT/backend"
+    exec "$INSTALL_ROOT/backend/.venv/bin/python" -P -m carlo.pi_run "$@"
+fi
+
 cd "$INSTALL_ROOT/backend"
 
 run_service() {
@@ -81,7 +90,7 @@ case "${1:-}" in
         exec .venv/bin/python -m carlo.production
         ;;
     *)
-        echo "usage: $0 {service|api|worker|migrate|bootstrap-admin|check}" >&2
+        echo "usage: $0 {service|api|worker|migrate|bootstrap-admin|check|pi-run}" >&2
         exit 2
         ;;
 esac

@@ -33,8 +33,20 @@ const getColumns = (): { status: TaskStatus; label: string; code: string }[] => 
   { status: 'FAILED', label: t("app.failed"), code: 'HALT' },
 ]
 const COLLAPSED_GOAL_LENGTH = 800
-const DONE_RETENTION_MS = 14 * 24 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+const BOARD_SETTINGS_KEY = 'carlo.boardSettings'
+const DEFAULT_BOARD_SETTINGS = { hideOldDone: true, doneDays: 7 }
 const PROJECT_COLORS = ['#dbe9e1', '#f2dfb7', '#d9e4f2', '#eadbea', '#f2d7d1', '#dce5bd']
+
+function readBoardSettings(): typeof DEFAULT_BOARD_SETTINGS {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(BOARD_SETTINGS_KEY) ?? 'null')
+    if (typeof saved?.hideOldDone === 'boolean' && Number.isSafeInteger(saved.doneDays) && saved.doneDays >= 1) {
+      return { hideOldDone: saved.hideOldDone, doneDays: saved.doneDays }
+    }
+  } catch { /* Board settings are still usable in memory. */ }
+  return DEFAULT_BOARD_SETTINGS
+}
 
 class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
   state: { error: Error | null } = { error: null }
@@ -77,6 +89,8 @@ export function App({ api = httpApi }: { api?: Api }) {
   const [view, setView] = useState<'board' | 'project' | 'discoveries' | 'actions' | 'downloads' | 'settings'>(() => route.get('view') === 'downloads' ? 'downloads' : 'board')
   const [openDiscoveryId, setOpenDiscoveryId] = useState<number | null>(null)
   const [boardLevel, setBoardLevel] = useState<'execution' | 'goals'>('execution')
+  const [boardSettings, setBoardSettings] = useState(readBoardSettings)
+  const [boardTime, setBoardTime] = useState(Date.now)
   const [lastEvent, setLastEvent] = useState<Event | null>(null)
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null)
   const [installUpdate, setInstallUpdate] = useState<(() => void) | null>(null)
@@ -192,14 +206,39 @@ export function App({ api = httpApi }: { api?: Api }) {
   const visibleTasks = useMemo(() => tasks.filter((task) =>
     (selectedProjectId === null || task.project_id === selectedProjectId)
     && !task.superseded_at
-    && (task.status !== 'DONE' || Date.parse(task.updated_at) >= Date.now() - DONE_RETENTION_MS)
   ), [selectedProjectId, tasks])
+  const doneCutoff = boardTime - boardSettings.doneDays * DAY_MS
   const boardTasks = useMemo(() => visibleTasks.filter((task) =>
-    boardLevel === 'goals' ? !task.parent_task_id : !task.subtask_count
-  ), [boardLevel, visibleTasks])
+    (boardLevel === 'goals' ? !task.parent_task_id : !task.subtask_count)
+    && !(boardSettings.hideOldDone && task.status === 'DONE'
+      && Date.parse(task.completed_at ?? task.updated_at) < doneCutoff)
+  ), [boardLevel, boardSettings.hideOldDone, doneCutoff, visibleTasks])
   const hasAggregates = visibleTasks.some((task) => task.subtask_count)
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null)
   const reorderableColumns: TaskStatus[] = ['NOT_READY', 'READY']
+
+  useEffect(() => {
+    if (view !== 'board' || !boardSettings.hideOldDone) return
+    setBoardTime(Date.now())
+    const timer = window.setInterval(() => setBoardTime(Date.now()), 60_000)
+    return () => window.clearInterval(timer)
+  }, [view, boardSettings.hideOldDone])
+
+  function saveBoardSettings(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    const doneDays = Number(data.get('doneDays'))
+    if (!Number.isSafeInteger(doneDays) || doneDays < 1) return
+    const settings = { hideOldDone: data.has('hideOldDone'), doneDays }
+    setBoardSettings(settings)
+    setBoardTime(Date.now())
+    try { window.localStorage.setItem(BOARD_SETTINGS_KEY, JSON.stringify(settings)) } catch { /* In-memory settings remain active. */ }
+    const panel = event.currentTarget.closest('details')
+    if (panel) {
+      panel.open = false
+      panel.querySelector('summary')?.focus()
+    }
+  }
 
   async function reorderColumn(status: TaskStatus, draggedId: string, targetId: string) {
     const ids = boardTasks.filter((task) => task.status === status).map((task) => task.id)
@@ -333,6 +372,14 @@ export function App({ api = httpApi }: { api?: Api }) {
             onClick={() => setSelectedProjectId(project.id)}
           >{project.key} · {project.name}</button>)}
         </nav>
+        <details className="board-settings">
+          <summary>{t('app.board_settings')}</summary>
+          <form onSubmit={saveBoardSettings}>
+            <label><input name="hideOldDone" type="checkbox" defaultChecked={boardSettings.hideOldDone} />{t('app.hide_old_done')}</label>
+            <label>{t('app.done_age_days')}<input name="doneDays" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" required defaultValue={boardSettings.doneDays} /></label>
+            <button type="submit">{t('app.save_board_settings')}</button>
+          </form>
+        </details>
       </CreateStrip>}
       {error && <div className="error-banner" role="alert"><span>{error}</span><button className="error-banner-close" aria-label={t("app.chiudi")} onClick={() => setError('')}>{t("app.message")}</button></div>}
       {installUpdate && <div className="update-banner">{tr("app.a_carlo_update_is_ready", { value: <button onClick={installUpdate}>{t("app.update_now")}</button> })}</div>}
@@ -692,7 +739,8 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rew
             target="_blank" rel="noopener" aria-label={t('app.open_test_report')}>
             {t('app.test_suite')} <span aria-hidden="true">↗</span>
           </a>
-          {!task.parent_task_id && <a href={`/?view=downloads&task=${encodeURIComponent(task.id)}`}>{t('downloads.title')}</a>}
+          {(!task.parent_task_id || task.plan?.metadata.child_delivery || task.events?.some(event => event.type === 'delivery.published'))
+            && <a href={`/?view=downloads&task=${encodeURIComponent(task.id)}`}>{t('downloads.title')}</a>}
           {task.stage === 'created' && <button onClick={startPlanning}>{t("app.build_brief_plan")}</button>}
           {task.stage === 'awaiting_approval' && task.plan && <button onClick={approve}>{task.plan.metadata.replan ? t("app.approve_replan_replace_subtasks") : t("app.approve_plan_ready")}</button>}
           {task.replan_allowed && <button disabled={replanPending} onClick={() => setReplanKind('subtasks')}>{t("app.replan_subtasks")}</button>}
@@ -783,7 +831,7 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rew
       })}</section>}
       {task.planning_question && <section className="planner-question">
         <h3>{t("app.planner_question")}</h3>
-        <p>{task.planning_question.text}</p>
+        <TaskMarkdown>{task.planning_question.text}</TaskMarkdown>
         <form onSubmit={(event) => {
           event.preventDefault()
           answerPlanning(String(new FormData(event.currentTarget).get('answer')))
@@ -1256,6 +1304,12 @@ function StructuredPlan({ plan }: { plan: Plan }) {
           {!!item.done_when?.length && <>
             <h4>{t("app.done_when")}</h4>
             <ul>{item.done_when.map((point) => <li key={point}>{point}</li>)}</ul>
+          </>}
+          {'delivery' in item && item.delivery && <>
+            <h4>{t('downloads.title')}</h4>
+            <p>{item.delivery.summary}</p>
+            <ul>{item.delivery.artifacts.map((artifact) => <li key={artifact.path}><code>{artifact.path}</code></li>)}</ul>
+            <ul>{[...item.delivery.commands, ...(item.delivery.integration_commands ?? [])].map((command) => <li key={command}><code>{command}</code></li>)}</ul>
           </>}
           {'verification' in item && !!item.verification.commands.length && <>
             <h4>{t("app.verification")}</h4>

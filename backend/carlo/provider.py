@@ -17,6 +17,7 @@ from typing import Any, Protocol
 from .maintenance import pi_process_lock
 from .execution_telemetry import ToolBudgetExceeded
 from .model_usage import model_usage_event
+from .model_providers import COMPLETE_PROFILE
 from .agent_activity import agent_selection, execution_configuration
 
 PI_JSON_EVENT_LIMIT = 4 * 1024 * 1024
@@ -25,6 +26,18 @@ PI_RPC_STDERR_LIMIT = 64 * 1024
 GIT_REVISION = re.compile(r"[0-9a-f]{40}\Z")
 logger = logging.getLogger("carlo.provider")
 PROJECT_DELIVERY_PROMPT = Path(__file__).resolve().parents[2] / "prompts" / "project-delivery.md"
+VISUAL_DESIGN_PROMPT = PROJECT_DELIVERY_PROMPT.with_name("visual-design.md")
+EXECUTION_GUARD = Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs"
+COMPLETE_WORKFLOW = (
+    "You are CARLO's complete profile in an interactive coding session. Use the user's language. "
+    "For an implementation request, inspect the repository, plan to the level the task needs, then "
+    "implement and run relevant checks in the same session. Ask only about consequential ambiguity "
+    "or when authorization is needed. When the user requests planning only, return the plan in plain "
+    "language and stop there. Use CARLO workflow skills as references for inspection, design, "
+    "and verification. Their JSON output contracts, read-only roles, and "
+    "formal task approval rules belong to CARLO's automated workflows. In this interactive session "
+    "respond conversationally and follow the user's instructions for editing and verification."
+)
 
 
 class ProviderError(RuntimeError):
@@ -278,29 +291,12 @@ class PiProvider:
         cwd = self._project_boundary(cwd)
         if self.status(session_id) == "running":
             raise ProviderError(f"session is already running: {session_id}")
-        self.session_dir.mkdir(parents=True, exist_ok=True)
-        package_paths, external_skills, resource_revisions = self._resource_snapshot()
-        configuration = self._execution_configuration(profile, external_skills, resource_revisions)
-        model, runtime_environment, runtime_packages = self._runtime(
-            profile, session_id, cwd, sandbox_read_paths, external_skills, configuration
+        command, runtime_environment, configuration, _ = self._launch(
+            profile, cwd, session_id, ("--mode", "rpc"), read_paths=sandbox_read_paths
         )
-        self._require_sandbox_rg(runtime_packages)
-        command = [
-            self.executable,
-            "--no-skills",
-            *self._package_arguments(runtime_packages, package_paths),
-            "--mode",
-            "rpc",
-            "--approve",
-            "--session-id",
-            session_id,
-            "--session-dir",
-            str(self.session_dir),
-            *self._profile_arguments(profile, model, external_skills, delivery_policy=configuration["project_delivery_policy"]),
-        ]
         tool_cap = profile.execution_policy.get("max_tool_calls")
         if tool_cap is not None:
-            command.extend(("--extension", str(Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs")))
+            command.extend(("--extension", str(EXECUTION_GUARD)))
         for extension in extensions:
             command.extend(("--extension", str(extension)))
         if self.debug:
@@ -332,6 +328,25 @@ class PiProvider:
             lambda: self._processes.pop(session_id, None),
             profile, configuration,
         )
+
+    async def run_interactive(self, profile: AgentProfile, cwd: str) -> int:
+        if profile.execution_policy.get("max_cost_usd") is not None:
+            raise ProviderError("this profile has a per-job cost cap that interactive Pi cannot enforce")
+        cwd = self._project_boundary(cwd)
+        command, environment, _, _ = self._launch(profile, cwd, f"manual-{uuid4().hex}")
+        command.extend(("--extension", str(EXECUTION_GUARD)))
+        child_environment = {key: value for key, value in os.environ.items() if not key.startswith("CARLO_")}
+        child_environment.update(environment)
+        tool_cap = profile.execution_policy.get("max_tool_calls")
+        if tool_cap is not None:
+            child_environment["CARLO_MAX_TOOL_CALLS"] = str(tool_cap)
+        async with pi_process_lock(self.lock_path, exclusive=False):
+            process = await asyncio.create_subprocess_exec(*command, cwd=cwd, env=child_environment)
+            try:
+                return await process.wait()
+            except BaseException:
+                await self._terminate(process)
+                raise
 
     async def run(
         self, profile: AgentProfile, instruction: str, cwd: str, session_id: str,
@@ -379,28 +394,10 @@ class PiProvider:
         continue_truncated: bool = True,
     ) -> AgentResult:
         cwd = self._project_boundary(cwd)
-        self.session_dir.mkdir(parents=True, exist_ok=True)
-        package_paths, external_skills, resource_revisions = self._resource_snapshot()
-        configuration = self._execution_configuration(profile, external_skills, resource_revisions, max_tool_calls)
-        model, runtime_environment, runtime_packages = self._runtime(
-            profile, session_id, cwd, external_skills=external_skills, configuration=configuration
+        base_command, runtime_environment, configuration, runtime_packages = self._launch(
+            profile, cwd, session_id, ("--mode", "json", "--print"), max_tool_calls=max_tool_calls
         )
-        self._require_sandbox_rg(runtime_packages)
-        base_command = [
-            self.executable,
-            "--no-skills",
-            *self._package_arguments(runtime_packages, package_paths),
-            "--mode",
-            "json",
-            "--print",
-            "--approve",
-            "--session-id",
-            session_id,
-            "--session-dir",
-            str(self.session_dir),
-        ]
-        base_command.extend(self._profile_arguments(profile, model, external_skills, delivery_policy=configuration["project_delivery_policy"]))
-        base_command.extend(("--extension", str(Path(__file__).resolve().parents[2] / "extensions" / "carlo-execution-guard.mjs")))
+        base_command.extend(("--extension", str(EXECUTION_GUARD)))
         if max_tool_calls is not None:
             if max_tool_calls < 1:
                 raise ValueError("max_tool_calls must be positive")
@@ -539,7 +536,7 @@ class PiProvider:
                 **loaded_packages,
                 **{
                     name: revision
-                    for name, revision in resource_revisions.items()
+                    for name, revision in configuration["resource_revisions"].items()
                     if name in profile.packages or name in profile.skills
                 },
             },
@@ -625,6 +622,24 @@ class PiProvider:
                     return
             await asyncio.sleep(0.25)
 
+    def _launch(
+        self, profile: AgentProfile, cwd: str, session_id: str, mode: tuple[str, ...] = (),
+        *, read_paths: tuple[Path, ...] = (), max_tool_calls: int | None = None,
+    ) -> tuple[list[str], dict[str, str], dict, tuple[ResolvedPiPackage | str, ...]]:
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        paths, skills, revisions = self._resource_snapshot()
+        configuration = self._execution_configuration(profile, skills, revisions, max_tool_calls)
+        model, environment, packages = self._runtime(profile, session_id, cwd, read_paths, skills, configuration)
+        self._require_sandbox_rg(packages)
+        command = [
+            self.executable, "--no-skills", *self._package_arguments(packages, paths), *mode,
+            "--approve", "--session-id", session_id, "--session-dir", str(self.session_dir),
+            *self._profile_arguments(profile, model, skills, delivery_policy=configuration["project_delivery_policy"]),
+        ]
+        if workflow := configuration.get("interactive_workflow"):
+            command.extend(("--append-system-prompt", workflow))
+        return command, environment, configuration, packages
+
     def _execution_configuration(self, profile: AgentProfile, external_skills: dict, revisions: dict,
                                  max_tool_calls: int | None = None) -> dict:
         if max_tool_calls is None:
@@ -641,6 +656,8 @@ class PiProvider:
         executable = shutil.which(self.executable)
         configuration["runtime_executable"] = str(Path(executable).resolve()) if executable else self.executable
         configuration["project_delivery_policy"] = PROJECT_DELIVERY_PROMPT.read_text()
+        if profile.name == COMPLETE_PROFILE:
+            configuration["interactive_workflow"] = f"{COMPLETE_WORKFLOW}\n\n{VISUAL_DESIGN_PROMPT.read_text()}"
         return configuration
 
     def _runtime(

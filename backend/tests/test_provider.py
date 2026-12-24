@@ -177,6 +177,63 @@ def _resolved_model() -> ResolvedModel:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("role", ["implementation", "complete"])
+async def test_manual_pi_uses_managed_runtime_on_the_chosen_checkout(tmp_path, monkeypatch, role):
+    executable = tmp_path / "fake-pi"
+    executable.write_text(
+        "#!/usr/bin/env python3\nimport json, os, sys\n"
+        "from pathlib import Path\n"
+        "Path('launch.json').write_text(json.dumps({"
+        "'args': sys.argv[1:], 'agent_dir': os.environ['PI_CODING_AGENT_DIR'], "
+        "'tool_cap': os.environ['CARLO_MAX_TOOL_CALLS'], "
+        "'model_key': os.environ['CARLO_PI_MODEL_API_KEY'] == 'secret-local-key', "
+        "'has_database_url': 'CARLO_DATABASE_URL' in os.environ}))\n"
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("CARLO_DATABASE_URL", "private-configuration")
+    checkout = tmp_path / "project"
+    checkout.mkdir()
+    package_dir = tmp_path / "sandbox"
+    package_dir.mkdir()
+    package = ResolvedPiPackage(1, "npm:pi-sandbox", "npm:pi-sandbox", "1.0", str(package_dir), {})
+    monkeypatch.setattr(PiProvider, "_require_sandbox_rg", lambda *_: None)
+    profile = AgentProfile(
+        role, None, "high", ("read", "bash"), ("carlo-runtime",), _resolved_model(),
+        packages=(package,), execution_policy={"max_tool_calls": 42},
+    )
+    sessions = tmp_path / "pi-manual-sessions"
+    provider = PiProvider(str(executable), sessions, runtime_builder=PiRuntimeSnapshotBuilder(tmp_path / "pi-runtime"))
+
+    assert await provider.run_interactive(profile, str(checkout)) == 0
+    launch = json.loads((checkout / "launch.json").read_text())
+    arguments = launch["args"]
+    assert "--mode" not in arguments and "--print" not in arguments
+    assert arguments[arguments.index("--session-dir") + 1] == str(sessions)
+    assert arguments[arguments.index("--model") + 1] == "omlx/qwen"
+    assert arguments[arguments.index("--thinking") + 1] == "high"
+    assert arguments[arguments.index("--tools") + 1] == "read,bash"
+    assert Path(arguments[arguments.index("--skill") + 1]).name == "carlo-runtime"
+    assert arguments[arguments.index("-e") + 1] == str(package_dir)
+    assert Path(arguments[arguments.index("--extension") + 1]).name == "carlo-execution-guard.mjs"
+    assert launch["tool_cap"] == "42" and launch["model_key"] and not launch["has_database_url"]
+    runtime = Path(launch["agent_dir"])
+    assert runtime.name.startswith("manual-") and (runtime / "sandbox.json").is_file()
+    manifest = (runtime / "manifest.json").read_text()
+    assert "secret-local-key" not in manifest
+    if role == "complete":
+        workflow = json.loads(manifest)["configuration"]["interactive_workflow"]
+        assert workflow in arguments
+        assert "implement and run relevant checks in the same session" in workflow
+        assert "Awesome DESIGN.md" in workflow
+    else:
+        assert arguments.count("--append-system-prompt") == 1
+
+    capped = replace(profile, execution_policy={"max_cost_usd": "1"})
+    with pytest.raises(ProviderError, match="cost cap"):
+        await provider.run_interactive(capped, str(checkout))
+
+
+@pytest.mark.asyncio
 async def test_rpc_conversation_exposes_model_usage_for_task_rework_costs(tmp_path: Path) -> None:
     executable = tmp_path / 'fake-pi'
     executable.write_text(

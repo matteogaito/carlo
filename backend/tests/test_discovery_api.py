@@ -57,6 +57,38 @@ def reviewed_state(state: dict) -> dict:
 
 
 @pytest.mark.asyncio
+async def test_discovery_cli_downloads_are_authenticated(tmp_path: Path, monkeypatch) -> None:
+    from carlo import downloads
+
+    monkeypatch.setattr(downloads, "DISCOVERY_BUILD_ROOT", tmp_path)
+    binary = tmp_path / "carlo-discovery-windows-amd64.exe"
+    binary.write_bytes(b"test release")
+    (tmp_path / "carlo-discovery-darwin-arm64").symlink_to(binary)
+    engine = create_async_engine("postgresql+psycopg:///carlo_test")
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+        await connection.execute(text("TRUNCATE users RESTART IDENTITY CASCADE"))
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    await bootstrap_admin(factory, "admin", "admin-password")
+    app = create_app(factory, FakeProvider(""), Settings(app_origin="http://test"))
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        root = "/api/downloads/carlo/discovery"
+        assert (await client.get(root)).status_code == 401
+        assert (await client.get(root + "/windows-amd64")).status_code == 401
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        assert (await client.get(root)).json() == [
+            {"platform": "windows-amd64", "name": binary.name, "url": root + "/windows-amd64"}
+        ]
+        response = await client.get(root + "/windows-amd64")
+        assert response.content == binary.read_bytes()
+        assert binary.name in response.headers["content-disposition"]
+        assert (await client.get(root + "/darwin-arm64")).status_code == 404
+        assert (await client.get(root + "/unknown")).status_code == 404
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_discovery_chat_task_handoff_and_close(tmp_path: Path) -> None:
     repository = tmp_path / "repo"
     subprocess.run(["git", "init", "-b", "main", str(repository)], check=True, capture_output=True)
@@ -167,7 +199,19 @@ async def test_discovery_chat_task_handoff_and_close(tmp_path: Path) -> None:
             })
             await session.commit()
 
-        tasks = await client.post(f'/api/discoveries/{discovery["id"]}/tasks', json={"proposal_ids": []})
+        discovery_path = f'/api/discoveries/{discovery["id"]}'
+        reviewed = (await client.get(discovery_path)).json()["review_tokens"]
+        async with factory() as session:
+            record = await session.get(Discovery, discovery["id"])
+            revised = deepcopy(record.state)
+            revised["task_proposals"][0]["plan_draft"]["plan_markdown"] += "\nValidate CSV headers."
+            record.state = revised
+            await session.commit()
+        stale = await client.post(discovery_path + "/tasks", json={"proposal_ids": [], "review_tokens": reviewed})
+        assert stale.status_code == 409
+        assert "proposal changed since review" in stale.json()["detail"]
+        reviewed = (await client.get(discovery_path)).json()["review_tokens"]
+        tasks = await client.post(discovery_path + "/tasks", json={"proposal_ids": [], "review_tokens": reviewed})
         assert tasks.status_code == 201
         assert [task["id"] for task in tasks.json()] == ["REP-1", "REP-4"]
         assert [task["status"] for task in tasks.json()] == ["IN_PROGRESS", "IN_PROGRESS"]

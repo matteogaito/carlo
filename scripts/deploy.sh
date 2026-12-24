@@ -179,6 +179,8 @@ UV_CACHE_DIR="$state_root/uv-cache" "$uv_bin" sync --project "$install_root/back
 CARLO_STATE_ROOT="$state_root" "$runner" migrate
 CARLO_STATE_ROOT="$state_root" "$runner" bootstrap-admin
 CARLO_STATE_ROOT="$state_root" "$runner" check
+/bin/mkdir -p "$service_home/.local/bin"
+/usr/bin/install -m 755 "$install_root/scripts/carlo-pi-run" "$service_home/.local/bin/carlo-pi-run"
 
 write_mac_plist() {
     label="$1"

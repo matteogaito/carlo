@@ -37,10 +37,11 @@ Before proposing a feature, find its delivery procedure in the project's Markdow
 documentation (README, relevant docs, project instructions, or DELIVERY.md).
 Search and read relevant documents; a file named DELIVERY.md is not required.
 Establish what the user will receive, where, how it is produced and verified,
-and the required dependencies, credentials/signing and environment. If Markdown
-does not establish this, ask the user and record the missing decision in
+and the required dependencies, credentials/signing and environment. Apply the
+shared project-delivery defaults where the target and procedure are clear. If a
+consequential choice remains, ask the user and record the missing decision in
 `unresolved_questions`; do not emit a ready task proposal or delegate this choice
-to implementation. Scripts help formulate a recommendation, not select a default.
+to implementation.
 Reuse explicit answers already given in Discovery rather than asking again.
 Preserve explicit user answers in `decisions` and the candidate's `megaprompt`,
 with document evidence when available. Only after delivery is agreed may the

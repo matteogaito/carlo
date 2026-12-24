@@ -19,6 +19,18 @@ and include localized states, accessibility labels and verification in the same
 work packages. Apply the `carlo-runtime` language standard. If the project has no
 policy, clarify supported languages, detection and fallback before specifying it.
 
+## Visual direction for native apps and websites
+
+Use the shared visual design policy for new interfaces and substantial redesigns.
+Read `DESIGN.md` or its project equivalent and inspect existing components. When
+the direction is open, offer two or three options with clickable visual previews
+and a recommendation. Ask for the choice through the JSON question channel.
+Markdown links can go inside the question string. Reuse an existing or already
+confirmed direction. Carry the chosen references and project-specific rules into
+the Brief and the affected work's constraints and visual acceptance checks.
+Technical plans inherit those decisions. Include design documentation work when
+the agreed direction should guide subsequent tasks.
+
 ## Containers, local integration and downloads
 
 Apply the shared project-delivery policy supplied by CARLO. Plan a production
@@ -223,23 +235,27 @@ helpful; omit them when a file-level instruction is sufficient.
 
 ## Validation strategy
 
-Before returning a feature plan, establish delivery from project Markdown or
-explicit Discovery/user decisions. No particular Markdown filename is required.
-If no Markdown documents delivery, ask through `{"question":"..."}` before
-producing an implementation-ready plan, even if build scripts suggest a plausible
-default. An explicit answer already given by the user settles that question.
+Before returning a feature plan, establish delivery from project Markdown,
+explicit Discovery/user decisions, or the applicable shared defaults.
+If a consequential delivery choice remains, ask through `{"question":"..."}`
+before producing an implementation-ready plan. An explicit answer already given
+by the user settles that question.
 Never defer an unknown delivery choice to an implementation task.
 Existing docs that conflict or omit consequential details also require clarification.
 
 Every feature plan includes `metadata.delivery` with `summary` (procedure and
-prerequisites), nonempty `evidence` (Markdown paths/sections or explicit user
-decisions), nonempty `outputs` (what and where), and nonempty `commands` (runnable
+prerequisites), nonempty `evidence` (project docs, explicit user decisions, or the
+shared policy and repository files supporting the default), nonempty `outputs`
+(what and where), and nonempty `commands` (runnable
 production and artifact checks). Include those exact commands in final
 `validation_commands`: CARLO rejects approval otherwise. Code/docs can be delivered
 as a validated checkout; do not invent an archive for them. Technical slices
 inherit delivery choices from the approved parent. Documentation of the agreed
 procedure may be implementation work; deciding the procedure cannot be.
 Summarize the agreed delivery and its proof in the reviewable `plan_markdown` too.
+For a downloadable package produced by a child, also describe who can use it
+and declare its own `delivery` contract on that child. Its build and verification
+commands run on the last technical slice, and the archive belongs to that child.
 Packaging does not authorize publishing, deploying, or changing machine permissions.
 
 Determine the closest realistic proof available, including where relevant:
@@ -269,9 +285,11 @@ is none.
 
 ## Implementation skills
 
-Recommend only skills visible in the planning context and relevant to this
-task. Prefer the smallest useful set for the implementation model. Never invent
-a skill name; return an empty list when no suitable skill is available.
+Recommend known skills relevant to the implementation. `frontend-design` is a
+managed skill available on demand. Include it in `metadata.skills` for work that
+implements a visual design. In a technical plan, select it only if the approved
+child includes that UI work. Use the agreed direction when applying it. Prefer
+the smallest useful set and return an empty list when no skill is needed.
 
 ## Output contract
 

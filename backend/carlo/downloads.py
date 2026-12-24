@@ -14,6 +14,21 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .models import Event, Task
 from .planning import DeliveryContract
 
+DISCOVERY_BUILD_ROOT = Path(__file__).resolve().parents[2] / "dist" / "carlo-discovery"
+DISCOVERY_BUILD_NAMES = {
+    "darwin-arm64": "carlo-discovery-darwin-arm64",
+    "linux-amd64": "carlo-discovery-linux-amd64",
+    "windows-amd64": "carlo-discovery-windows-amd64.exe",
+}
+
+
+def discovery_binary(platform: str) -> Path | None:
+    name = DISCOVERY_BUILD_NAMES.get(platform)
+    if name is None:
+        return None
+    path = DISCOVERY_BUILD_ROOT / name
+    return path if path.is_file() and not path.is_symlink() else None
+
 
 class DeliveryError(ValueError):
     pass

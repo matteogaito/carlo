@@ -1,9 +1,10 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { DownloadsView } from './DownloadsView'
+import { discoveryPlatform } from './CarloDownloads'
 import { httpApi, type DownloadArtifact, type Task } from './api'
 
-afterEach(() => { cleanup(); window.history.replaceState({}, '', '/') })
+afterEach(() => { cleanup(); vi.restoreAllMocks(); window.history.replaceState({}, '', '/') })
 
 const item: DownloadArtifact = {
   id: 'file', delivery_id: 50, project_id: 1, project_key: 'PHOTO', project_name: 'PhotoDigger',
@@ -14,6 +15,38 @@ const item: DownloadArtifact = {
   url: '/api/downloads/50/file',
 }
 const projects = [{id: 1, name: 'PhotoDigger', key: 'PHOTO', repository_path: '/repo', default_branch: 'main', integration_branch: 'dev', validation_commands: []}]
+
+it('recommends the host binary under Carlo / Discovery and keeps the other builds available', async () => {
+  vi.spyOn(navigator, 'platform', 'get').mockReturnValue('Win32')
+  vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Windows NT 10.0; Win64; x64')
+  const listDiscoveryBinaries = async () => [
+    { platform: 'darwin-arm64', name: 'mac-bin', url: '/mac' },
+    { platform: 'linux-amd64', name: 'linux-bin', url: '/linux' },
+    { platform: 'windows-amd64', name: 'win-bin.exe', url: '/win' },
+  ] as const
+  render(<DownloadsView api={{ ...httpApi,
+    listDownloads: async () => ({ items: [], next_before: null }),
+    listDiscoveryBinaries: async () => [...await listDiscoveryBinaries()],
+  }} projects={projects} event={null} />)
+
+  const carlo = await screen.findByRole('region', { name: 'CARLO' })
+  expect(within(carlo).getByText('Discovery')).toBeTruthy()
+  expect((await within(carlo).findByRole('link', { name: 'Download for Windows · x86-64' })).getAttribute('href')).toBe('/win')
+  fireEvent.click(within(carlo).getByText('Other platforms'))
+  expect(within(carlo).getByRole('link', { name: 'macOS · Apple Silicon' }).getAttribute('download')).toBe('mac-bin')
+  expect(within(carlo).getByRole('link', { name: 'Linux · x86-64' }).getAttribute('href')).toBe('/linux')
+})
+
+it('recognizes Linux and macOS and skips unsupported mobile or CPU variants', async () => {
+  const host = { platform: 'MacIntel', userAgent: 'Macintosh', maxTouchPoints: 0 }
+  expect(await discoveryPlatform(host)).toBe('darwin-arm64')
+  expect(await discoveryPlatform({ ...host, maxTouchPoints: 5 })).toBe(null)
+  expect(await discoveryPlatform({ ...host, platform: 'Linux x86_64', userAgent: '' })).toBe('linux-amd64')
+  expect(await discoveryPlatform({ ...host, platform: 'Linux aarch64', userAgent: '' })).toBe(null)
+  expect(await discoveryPlatform({ ...host, userAgentData: {
+    platform: 'macOS', getHighEntropyValues: async () => ({ architecture: 'x86', bitness: '64' }),
+  } })).toBe(null)
+})
 
 it('shows archived files, instructions and authenticated download and task links', async () => {
   const listDownloads = vi.fn(async () => ({items: [item], next_before: null}))

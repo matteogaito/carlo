@@ -19,7 +19,7 @@ from .maintenance import (
 )
 from .model_providers import CredentialCipher
 from .logging_config import configure_logging
-from .pi_runtime import PiRuntimeSnapshotBuilder
+from .pi_runtime import managed_pi_provider
 from .pi_packages import PiPackageManager
 from .models import Task
 from .orchestrator import ImplementationPipeline, Orchestrator, TaskStopRequested
@@ -96,26 +96,14 @@ async def run() -> None:
         and "CHANGE_ME" not in settings.credential_encryption_key
         else None
     )
-    runtime_builder = PiRuntimeSnapshotBuilder(
-        Path(settings.artifact_root) / "pi-runtime"
-    )
-    runtime_builder.cleanup_temporary_files()
+    provider = managed_pi_provider(settings)
+    provider.runtime_builder.cleanup_temporary_files()
     resource_root = Path(settings.artifact_root) / "pi-resources"
     lock_path = Path(settings.artifact_root) / "pi-runtime.lock"
     package_manager = PiPackageManager(
         Path(settings.pi_executable),
         Path(settings.artifact_root) / "pi-packages",
         lock_path,
-    )
-    provider = PiProvider(
-        settings.pi_executable,
-        Path(settings.artifact_root) / "pi-sessions",
-        runtime_builder=runtime_builder,
-        resource_root=resource_root,
-        managed_skills={"frontend-design": "skills/frontend-design"},
-        resource_manifest=resource_root / "revisions.json",
-        debug=settings.log_level == "DEBUG",
-        idle_timeout_seconds=settings.pi_idle_timeout_seconds,
     )
     pipeline = ImplementationPipeline(
         factory,

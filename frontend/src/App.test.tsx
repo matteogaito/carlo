@@ -162,6 +162,7 @@ const task: Task = {
 const api: Api = {
   importDownload: async () => [],
   listDownloads: async () => ({ items: [], next_before: null }),
+  listDiscoveryBinaries: async () => [],
   me: async () => ({ username: 'admin', role: 'admin' }),
   login: async () => ({ username: 'admin', role: 'admin' }),
   logout: async () => undefined,
@@ -511,16 +512,22 @@ describe('CARLO board', () => {
     expect(getTask).toHaveBeenCalledWith('CAR-1')
   })
 
-  it('filters by project and hides done tasks untouched for 14 days', async () => {
+  it('filters by project and saves the Done age limit and visibility', async () => {
+    const stored = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+    })
     const projects: Project[] = [
       { id: 1, name: 'CARLO', key: 'CAR', repository_path: '/tmp/carlo', default_branch: 'main', integration_branch: 'main', validation_commands: [] },
       { id: 2, name: 'Operations', key: 'OPS', repository_path: '/tmp/ops', default_branch: 'main', integration_branch: 'main', validation_commands: [] },
     ]
     const carTask = { ...task, id: 'CAR-1', title: 'Current CARLO work', project_id: 1 }
     const opsTask = { ...task, id: 'OPS-1', title: 'Operations work', project_id: 2, status: 'READY' as const }
-    const recentDone = { ...task, id: 'CAR-2', title: 'Recent result', project_id: 1, status: 'DONE' as const, updated_at: new Date(Date.now() - 13 * 86400000).toISOString() }
-    const oldDone = { ...task, id: 'CAR-3', title: 'Old result', project_id: 1, status: 'DONE' as const, updated_at: new Date(Date.now() - 15 * 86400000).toISOString() }
-    render(<App api={{ ...api, listProjects: async () => projects, listTasks: async () => [carTask, opsTask, recentDone, oldDone] }} />)
+    const recentDone = { ...task, id: 'CAR-2', title: 'Recent result', project_id: 1, status: 'DONE' as const, updated_at: new Date(Date.now() - 6 * 86400000).toISOString() }
+    const oldDone = { ...recentDone, id: 'CAR-3', title: 'Old result', completed_at: new Date(Date.now() - 8 * 86400000).toISOString() }
+    const boardApi = { ...api, listProjects: async () => projects, listTasks: async () => [carTask, opsTask, recentDone, oldDone] }
+    const board = render(<App api={boardApi} />)
 
     const projectBar = await screen.findByRole('navigation', { name: 'Projects' })
     const carFilter = await within(projectBar).findByRole('button', { name: 'CAR · CARLO' })
@@ -528,7 +535,23 @@ describe('CARLO board', () => {
     expect(screen.getByRole('button', { name: /CAR-2.*Recent result/ })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /CAR-3.*Old result/ })).toBeNull()
 
-    await userEvent.click(within(projectBar).getByRole('button', { name: 'OPS · Operations' }))
+    await userEvent.click(screen.getByText('Board settings'))
+    const days = screen.getByRole('spinbutton', { name: 'Days since completion' })
+    expect((days as HTMLInputElement).value).toBe('7')
+    fireEvent.change(days, { target: { value: '10' } })
+    await userEvent.click(screen.getByRole('button', { name: 'Save board settings' }))
+    expect(screen.getByRole('button', { name: /CAR-3.*Old result/ })).toBeTruthy()
+    board.unmount()
+    render(<App api={boardApi} />)
+    expect(await screen.findByRole('button', { name: /CAR-3.*Old result/ })).toBeTruthy()
+
+    await userEvent.click(screen.getByText('Board settings'))
+    fireEvent.change(screen.getByRole('spinbutton', { name: 'Days since completion' }), { target: { value: '1' } })
+    await userEvent.click(screen.getByRole('checkbox', { name: 'Hide older Done tasks' }))
+    await userEvent.click(screen.getByRole('button', { name: 'Save board settings' }))
+    expect(screen.getByRole('button', { name: /CAR-3.*Old result/ })).toBeTruthy()
+
+    await userEvent.click(screen.getByRole('button', { name: 'OPS · Operations' }))
     expect(screen.getByRole('button', { name: /OPS-1.*Operations work/ })).toBeTruthy()
     expect(screen.queryByRole('button', { name: /CAR-1.*Current CARLO work/ })).toBeNull()
   })
@@ -960,13 +983,15 @@ describe('CARLO board', () => {
   })
 
   it('answers a focused planner question from task detail', async () => {
-    const questioning = { ...task, status: 'NOT_READY' as const, stage: 'planning', planning_question: { text: 'Which error envelope?' } }
+    const preview = 'https://www.raycast.com/press#screenshots'
+    const questioning = { ...task, status: 'NOT_READY' as const, stage: 'planning', planning_question: { text: `Use a compact style like [Raycast screenshots](${preview})?` } }
     const answerPlanning = vi.fn(async () => ({ ...questioning, planning_question: null }))
     render(<App api={{ ...api, listTasks: async () => [questioning], getTask: async () => questioning, answerPlanning }} />)
     await userEvent.click(await screen.findByRole('button', { name: /CAR-1.*Login flow/i }))
-    await userEvent.type(await screen.findByLabelText('Planner answer'), 'Use the existing envelope')
+    expect(screen.getByRole('link', { name: 'Raycast screenshots' }).getAttribute('href')).toBe(preview)
+    await userEvent.type(await screen.findByLabelText('Planner answer'), 'Use the compact style')
     await userEvent.click(screen.getByRole('button', { name: 'Answer planner' }))
-    expect(answerPlanning).toHaveBeenCalledWith('CAR-1', 'Use the existing envelope')
+    expect(answerPlanning).toHaveBeenCalledWith('CAR-1', 'Use the compact style')
   })
 
   it('starts rework from the failed task action bar at the top', async () => {

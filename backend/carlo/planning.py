@@ -9,7 +9,9 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .models import Project
-from .provider import AgentEventHandler, AgentProfile, AgentResult, CodingAgentProvider, ProviderError
+from .provider import (
+    VISUAL_DESIGN_PROMPT, AgentEventHandler, AgentProfile, AgentResult, CodingAgentProvider, ProviderError,
+)
 
 
 class PlanningError(ValueError):
@@ -63,6 +65,8 @@ class Planner:
         on_retry: AgentEventHandler | None = None,
     ) -> "PlanPayload | PlanningQuestion":
         instruction = request.instruction or planning_instruction(request)
+        if not request.technical_plan:
+            instruction = f"{VISUAL_DESIGN_PROMPT.read_text()}\n\n{instruction}"
         if request.implementation_target:
             instruction += "\nImplementation target: " + json.dumps(request.implementation_target)
             if request.technical_plan:
@@ -160,8 +164,8 @@ class DeliveryContract(BaseModel):
 def require_delivery(metadata: dict[str, Any]) -> DeliveryContract:
     if not metadata.get("delivery"):
         raise ValueError(
-            "delivery procedure is unresolved: inspect project Markdown documentation and "
-            "ask the user before proposing a ready plan; metadata.delivery is required"
+            "delivery procedure is unresolved: inspect project Markdown and apply the shared "
+            "delivery defaults; ask about consequential choices; metadata.delivery is required"
         )
     delivery = DeliveryContract.model_validate(metadata["delivery"])
     if set([*delivery.commands, *delivery.integration_commands]) - set(metadata.get("validation_commands") or []):
@@ -281,6 +285,13 @@ class FeatureTask(BaseModel):
     interfaces: list[str] = Field(default_factory=list)
     constraints: list[str] = Field(default_factory=list)
     done_when: list[str] = Field(min_length=1)
+    delivery: DeliveryContract | None = None
+
+    @model_validator(mode="after")
+    def downloadable_delivery(self) -> "FeatureTask":
+        if self.delivery is not None and not self.delivery.artifacts:
+            raise ValueError("child delivery must declare at least one Download artifact")
+        return self
 
 
 class PlanPayload(BaseModel):
@@ -328,6 +339,7 @@ def feature_task_example() -> dict[str, Any]:
         "interfaces": ["contract with earlier or later children"],
         "constraints": [],
         "done_when": ["observable acceptance criterion"],
+        "delivery": None,
     }
 
 
@@ -338,7 +350,7 @@ def planning_instruction(request: PlanningRequest, *, fresh_rework: bool = False
         "metadata": {
             "delivery": None if request.technical_plan else {
                 "summary": "Agreed procedure and prerequisites for delivering this feature",
-                "evidence": ["project Markdown path/section or explicit Discovery user decision"],
+                "evidence": ["project Markdown, Discovery user decision, or shared default and supporting repository files"],
                 "outputs": ["exact artifact or delivered checkout path"],
                 "commands": ["verified production and artifact-check commands, also in validation_commands"],
                 "artifacts": [{"path": "project-relative packaged file for Download, e.g. dist/App.zip", "label": "Human-readable artifact name"}],
@@ -383,6 +395,8 @@ def planning_instruction(request: PlanningRequest, *, fresh_rework: bool = False
         "child outcomes as independent verification requires. Describe behavior, contracts, constraints, and "
         "acceptance criteria. Do not choose files, edits, or tool budgets for children yet; a technical planner "
         "will inspect the actual checkout immediately before each child executes. "
+        "When a child produces its own Download package, set that child's delivery to a contract with "
+        "the same fields as metadata.delivery. Its commands run on that child's final slice. "
     )
     return (
         rework + f"Inspect the repository and plan task {request.title}: {request.goal}\n"

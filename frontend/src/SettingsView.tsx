@@ -375,6 +375,7 @@ function AgentProfiles({ profiles, providers, models, packages, skills, defaults
       const shownWindow = capSelection && modelWindow != null ? Math.min(Number(capSelection), modelWindow) : modelWindow
       const inheritedPackages = packages.filter((item) => item.is_default).map((item) => item.name)
       const inheritedSkills = defaults?.default_skills || []
+      const profileSkills = [...new Set([...profile.required_skills, ...profile.default_skills])]
       return <form key={`${profile.name}|${inheritedPackages.join(',')}|${inheritedSkills.join(',')}`} onChange={() => setSaved(null)} onSubmit={(event) => {
         event.preventDefault()
         setSaved(null)
@@ -409,7 +410,9 @@ function AgentProfiles({ profiles, providers, models, packages, skills, defaults
           ...(JSON.stringify(executionPolicy) !== JSON.stringify(profile.execution_policy || {}) ? { execution_policy: executionPolicy } : {}),
         }).then((ok) => ok && setSaved(profile.name))
       }}>
-        <div><span>{profile.provider}</span><h3>{label}</h3>{label === 'Advisor' && <p>{t("settings.diagnoses_failures_and_revises_the_strategy_before_retrying")}</p>}<small>{profile.default_skills.join(' · ') || t("settings.no_skills")}</small></div>
+        <div><span>{profile.provider}</span><h3>{label}</h3>{label === 'Advisor' && <p>{t("settings.diagnoses_failures_and_revises_the_strategy_before_retrying")}</p>}
+          {profile.name === 'complete' && <p>{t('settings.complete_profile_description')}</p>}
+          <small>{profileSkills.join(' · ') || t("settings.no_skills")}</small></div>
         <div className="profile-controls"><label>{tr("settings.model_for", { label: label, value: <select name="model" value={modelId} required onChange={(event) => {
           setSelectedModels((current) => ({ ...current, [profile.name]: event.target.value }))
           setSelectedCaps((current) => ({ ...current, [profile.name]: '' }))
