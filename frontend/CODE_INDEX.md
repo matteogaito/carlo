@@ -1,5 +1,20 @@
 # Frontend code index
 
+## Worker readiness
+
+`src/App.tsx` shows worker startup checks in Settings, dispatch blockers on the board
+and persistent intervention notices linked to the relevant task. The snapshot
+comes from `src/api.ts::workerStartup` and live `worker.blocked` and `worker.started`
+events. Task details show `idle_timeouts` for the task and its children,
+with a private link to each available desktop screenshot.
+
+## Action pipelines
+
+`src/ActionsView.tsx` lists committed workflows, release progress, previews and
+promotion confirmations. `src/PipelineDialog.tsx` edits the inventory and project
+bindings. `TaskDetail` and `DiscoveriesView` submit the optional test deployment
+at approval. The API contract is in `src/api.ts` and translations use `ci.*`.
+
 ## Project downloads
 
 A single Download tab lists archived deliveries across projects, with project and

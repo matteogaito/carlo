@@ -105,9 +105,15 @@ async def test_discovery_chat_task_handoff_and_close(tmp_path: Path) -> None:
         await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
         client.headers["Origin"] = "http://test"
         project = (await client.post("/api/projects", json={"name": "Repo", "key": "REP", "repository_path": str(repository)})).json()
+        unnamed = await client.post("/api/discoveries", json={"project_id": project["id"], "message": "Review\nphoto filters"})
+        assert unnamed.status_code == 201
+        assert unnamed.json()["title"] == "Review photo filters"
+        assert unnamed.json()["state"]["auto_title_pending"] is True
         created = await client.post("/api/discoveries", json={"project_id": project["id"], "title": "Explore imports", "message": "How should imports work?"})
         assert created.status_code == 201
         discovery = created.json()
+        assert discovery["title"] == "Explore imports"
+        assert "auto_title_pending" not in discovery["state"]
         assert discovery["status"] == "OPEN"
         assert discovery["messages"][0]["content"] == "How should imports work?"
         assert discovery["current_turn"]["status"] == "QUEUED"

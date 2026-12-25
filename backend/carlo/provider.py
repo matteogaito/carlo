@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from .maintenance import pi_process_lock
+from .macos import InterventionRequired
 from .execution_telemetry import ToolBudgetExceeded
 from .model_usage import model_usage_event
 from .model_providers import COMPLETE_PROFILE
@@ -376,6 +377,9 @@ class PiProvider:
                     await on_event(job.result("failed", error))
                 except Exception:
                     logger.exception("Could not persist failed job evidence session=%s", session_id)
+            if isinstance(error, ProviderError) and re.search(r"ECONNREFUSED (?:127\.0\.0\.1|::1):\d+", str(error)):
+                provider = profile.resolved_model.provider_slug if profile.resolved_model else profile.name
+                raise InterventionRequired(f"Local provider {provider} refused the connection. Start it before retrying.") from error
             raise
         if on_event:
             await on_event(job.result("completed"))
@@ -447,6 +451,15 @@ class PiProvider:
                                 timeout=self.idle_timeout_seconds,
                             )
                         except TimeoutError as error:
+                            if on_event:
+                                try:
+                                    await asyncio.wait_for(on_event({
+                                        "type": "agent.idle_timeout",
+                                        "payload": {"profile": profile.name, "session_id": session_id,
+                                                    "timeout_seconds": self.idle_timeout_seconds},
+                                    }), timeout=7)
+                                except Exception:
+                                    logger.exception("Could not save Pi timeout evidence session=%s", session_id)
                             raise ProviderError(
                                 f"Pi produced no events for {self.idle_timeout_seconds:g}s"
                             ) from error
@@ -462,6 +475,9 @@ class PiProvider:
                             raise ProviderError("Pi returned malformed JSON events") from error
                         if not isinstance(event, dict):
                             raise ProviderError("Pi returned a non-object JSON event")
+                        # Only the local watchdog may request a desktop capture.
+                        if event.get("type") == "agent.idle_timeout":
+                            continue
                         attempt_events.append(event)
                         if event.get("type") == "tool_execution_start":
                             tool_calls_consumed += 1
@@ -484,6 +500,9 @@ class PiProvider:
                 for line in stderr.decode(errors="replace").splitlines():
                     if line.startswith("CARLO_PI_REQUEST_DIAGNOSTIC "):
                         logger.info("Pi request session=%s %s", session_id, line.removeprefix("CARLO_PI_REQUEST_DIAGNOSTIC "))
+            if request := re.search(rb"CARLO_ADMIN_REQUEST_BLOCKED:([A-Za-z]{1,32})\b", stderr):
+                tool = request[1].decode("ascii")
+                raise InterventionRequired(f"CARLO blocked a privilege request via {tool}. Review the task and host permissions before retrying.")
             if b"CARLO_TOOL_BUDGET_EXCEEDED" in stderr:
                 raise ToolBudgetExceeded(f"tool-call budget exceeded ({max_tool_calls})")
 
@@ -613,7 +632,7 @@ class PiProvider:
                         if kind not in {"started", "finished", "timed_out", "interrupted"} or not isinstance(pid, int) or pid < 1:
                             continue
                         active.add(pid) if kind == "started" else active.discard(pid)
-                        await on_event({"type": "command_watchdog", **event})
+                        await on_event({**event, "type": "command_watchdog"})
             if process.returncode is not None:
                 if not active:
                     return

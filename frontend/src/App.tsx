@@ -92,6 +92,7 @@ export function App({ api = httpApi }: { api?: Api }) {
   const [boardSettings, setBoardSettings] = useState(readBoardSettings)
   const [boardTime, setBoardTime] = useState(Date.now)
   const [lastEvent, setLastEvent] = useState<Event | null>(null)
+  const [startup, setStartup] = useState<Event | null>(null)
   const [selectedProjectId, setSelectedProjectId] = useState<number | null>(null)
   const [installUpdate, setInstallUpdate] = useState<(() => void) | null>(null)
   const [detailWidth, setDetailWidth] = useState(() => Math.round(window.innerWidth / 2))
@@ -161,9 +162,14 @@ export function App({ api = httpApi }: { api?: Api }) {
       }
     }
     void refresh()
+    const loadStartup = () => void api.workerStartup().then(item => {
+      if (active && item) setStartup(previous => previous && previous.sequence > item.sequence ? previous : item)
+    }).catch(report)
+    loadStartup()
     const closeEvents = api.events(
       (event) => {
         setLastEvent(event)
+        if (event.type === 'worker.started' || event.type === 'worker.blocked') setStartup(event)
         if (event.task_id) {
           refreshSelected ||= event.task_id === selectedRef.current?.id || event.payload?.parent_task_id === selectedRef.current?.id
           if (taskRefreshTimer) window.clearTimeout(taskRefreshTimer)
@@ -185,7 +191,7 @@ export function App({ api = httpApi }: { api?: Api }) {
           }, 150)
         }
       },
-      (online) => { if (active) { setConnected(online); if (online) void refresh() } },
+      (online) => { if (active) { setConnected(online); if (online) { void refresh(); loadStartup() } } },
       () => setUser(null),
     )
     return () => {
@@ -196,7 +202,9 @@ export function App({ api = httpApi }: { api?: Api }) {
     }
   }, [api, refresh, user, reportView, linkedTaskId])
 
-  const active = useMemo(() => tasks.find((task) => task.status === 'IN_PROGRESS' && !task.superseded_at), [tasks])
+  const active = useMemo(() => tasks.find((task) => task.status === 'IN_PROGRESS' && task.stage !== 'blocked' && !task.superseded_at), [tasks])
+  const workerBlocked = startup?.type === 'worker.blocked'
+  const checks = startup?.payload.mac_checks as Record<string, boolean | null> | undefined
   const workingDiscovery = useMemo(
     () => discoveries.find((discovery) =>
       discovery.current_turn?.status === 'RUNNING' || discovery.current_turn?.status === 'QUEUED'
@@ -320,6 +328,7 @@ export function App({ api = httpApi }: { api?: Api }) {
       await api.logout()
     } finally {
       setProjects([])
+      setStartup(null)
       setTasks([])
       setSelected(null)
       setUser(null)
@@ -383,6 +392,22 @@ export function App({ api = httpApi }: { api?: Api }) {
       </CreateStrip>}
       {error && <div className="error-banner" role="alert"><span>{error}</span><button className="error-banner-close" aria-label={t("app.chiudi")} onClick={() => setError('')}>{t("app.message")}</button></div>}
       {installUpdate && <div className="update-banner">{tr("app.a_carlo_update_is_ready", { value: <button onClick={installUpdate}>{t("app.update_now")}</button> })}</div>}
+      {startup && (workerBlocked || (view === 'settings' && checks)) &&
+        <details className="mac-checks" open={workerBlocked}>
+          <summary>{t(workerBlocked ? 'mac.warning' : 'mac.ready')} · {new Date(startup.created_at).toLocaleString(getLocale())}</summary>
+          {startup.payload.pi_version === 'unknown' && <p>{t('mac.piMissing')}</p>}
+          {!!startup.payload.offline_providers && <p>{t('mac.offline', { providers: startup.payload.offline_providers })}</p>}
+          {checks && <><ul>{Object.entries(checks).map(([name, ok]) => <li key={name}>
+            {t('mac.' + name)} · <strong>{t(ok === null ? 'mac.unknown' : ok ? 'mac.ok' : 'mac.missing')}</strong>
+          </li>)}</ul>
+          {t('mac.manual')}
+          {startup.payload.screen_capture_ready === false && <p>{t('timeout.permission')}</p>}</>}
+        </details>}
+      {tasks.filter(item => item.intervention && !item.superseded_at).map(item =>
+        <div className="update-banner intervention" role="alert" key={item.id}>
+          <strong>{t('mac.action')}</strong><span>{item.intervention}</span>
+          <button onClick={() => { setView('board'); void openTask(item.id) }}>{t('mac.open', { id: item.id })}</button>
+        </div>)}
 
       <ErrorBoundary key={view}>
       {view === 'board' ? <main className={selected ? 'workspace detail-open' : 'workspace'}>
@@ -448,10 +473,10 @@ export function App({ api = httpApi }: { api?: Api }) {
             deleteTask={() => void api.deleteTask(selected.id).then(() => { setSelected(null); return refresh() }).catch((cause) => setError(String(cause)))}
             onOpenParent={() => selected.parent_task_id && void openTask(selected.parent_task_id)}
             onOpenTask={id => void openTask(id)}
-            approve={() => {
+            approve={(deployTest = false) => {
               const revision = selected.validation_amendment?.status === 'pending'
                 ? selected.validation_amendment.revision : selected.plan?.revision
-              if (revision !== undefined) void act(() => api.approvePlan(selected.id, revision, selected.version))
+              if (revision !== undefined) void act(() => deployTest ? api.approvePlan(selected.id, revision, selected.version, true, true) : api.approvePlan(selected.id, revision, selected.version))
             }}
             rejectValidationAmendment={() => selected.validation_amendment && void act(() =>
               api.approvePlan(selected.id, selected.validation_amendment!.revision, selected.version, false)
@@ -461,7 +486,7 @@ export function App({ api = httpApi }: { api?: Api }) {
             resize={setDetailWidth}
           />
         )}
-      </main> : view === 'project' ? <ProjectView api={api} projects={projects} /> : view === 'discoveries' ? <DiscoveriesView api={api} projects={projects} event={lastEvent} connected={connected} setError={setError} openDiscoveryId={openDiscoveryId} onOpenedDiscovery={() => setOpenDiscoveryId(null)} /> : view === 'actions' ? <ActionsView api={api} projects={projects} event={lastEvent} setError={setError} /> : view === 'downloads' ? <DownloadsView api={api} projects={projects} tasks={tasks} event={lastEvent} /> : <SettingsView api={api} event={lastEvent} setError={setError} />}
+      </main> : view === 'project' ? <ProjectView api={api} projects={projects} /> : view === 'discoveries' ? <DiscoveriesView api={api} projects={projects} event={lastEvent} connected={connected} setError={setError} openDiscoveryId={openDiscoveryId} onOpenedDiscovery={() => setOpenDiscoveryId(null)} /> : view === 'actions' ? <ActionsView openReview={id => { setOpenDiscoveryId(id); setView('discoveries') }} api={api} projects={projects} event={lastEvent} setError={setError} /> : view === 'downloads' ? <DownloadsView api={api} projects={projects} tasks={tasks} event={lastEvent} /> : <SettingsView api={api} event={lastEvent} setError={setError} />}
       </ErrorBoundary>
       <BuildFooter />
     </div>
@@ -645,12 +670,14 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rew
   deleteTask: () => void
   onOpenParent: () => void
   onOpenTask: (id: string) => void
-  approve: () => void
+  approve: (deployTest?: boolean) => void
   rejectValidationAmendment: () => void
   answerPlanning: (answer: string) => void
   width: number
   resize: (width: number) => void
 }) {
+  const [deployment, setDeployment] = useState('')
+  const planId = task.id + '/' + task.plan?.revision
   const validations = task.plan?.metadata.validation_commands || []
   const phases = task.plan?.metadata.implementation_phases || []
   const structuredPlan = Boolean(
@@ -734,6 +761,9 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rew
           <button className="close" onClick={close} aria-label={t("app.close_task_detail")}>{t("app.message")}</button>
         </header>
         <p className="detail-stage">{stateLabel(task.status)} · {stateLabel(task.stage)}</p>
+        {task.stage === 'awaiting_approval' && task.plan && !task.parent_task_id &&
+          <label className="ci-choice"><input type="checkbox" checked={deployment === planId} onChange={event => setDeployment(event.target.checked ? planId : '')} />{t('ci.optIn')}</label>}
+        {task.plan?.metadata.pipeline && <p>{t('ci.test')} · {task.plan.metadata.pipeline.namespace}</p>}
         <nav className="task-actions" aria-label={t("app.task_actions")}>
           <a className="task-suite-link" href={`/?view=test-report&task=${encodeURIComponent(task.id)}`}
             target="_blank" rel="noopener" aria-label={t('app.open_test_report')}>
@@ -742,17 +772,17 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rew
           {(!task.parent_task_id || task.plan?.metadata.child_delivery || task.events?.some(event => event.type === 'delivery.published'))
             && <a href={`/?view=downloads&task=${encodeURIComponent(task.id)}`}>{t('downloads.title')}</a>}
           {task.stage === 'created' && <button onClick={startPlanning}>{t("app.build_brief_plan")}</button>}
-          {task.stage === 'awaiting_approval' && task.plan && <button onClick={approve}>{task.plan.metadata.replan ? t("app.approve_replan_replace_subtasks") : t("app.approve_plan_ready")}</button>}
+          {task.stage === 'awaiting_approval' && task.plan && <button onClick={() => approve(deployment === planId)}>{task.plan.metadata.replan ? t("app.approve_replan_replace_subtasks") : t("app.approve_plan_ready")}</button>}
           {task.replan_allowed && <button disabled={replanPending} onClick={() => setReplanKind('subtasks')}>{t("app.replan_subtasks")}</button>}
           {task.technical_replan_allowed && !validationApprovalPending &&
             <button disabled={replanPending} onClick={() => setReplanKind('technical')}>{t("app.replan_technical_plan")}</button>}
-          {!validationApprovalPending && task.status === 'IN_PROGRESS' && task.stage === 'blocked' && Boolean(task.plan?.metadata.amendment) && <button onClick={approve}>{t("app.approve_amendment")}</button>}
+          {!validationApprovalPending && task.status === 'IN_PROGRESS' && task.stage === 'blocked' && Boolean(task.plan?.metadata.amendment) && <button onClick={() => approve()}>{t("app.approve_amendment")}</button>}
           {task.status === 'IN_PROGRESS' && task.stage !== 'blocked' && <button className="danger" onClick={stop}>{t("app.stop_ready")}</button>}
           {task.status === 'IN_PROGRESS' && task.stage !== 'blocked' && !task.parent_task_id && <button onClick={hold}>{t("app.put_in_not_ready")}</button>}
           {task.status === 'FAILED' && !task.parent_task_id && <button onClick={hold}>{t("app.put_in_not_ready")}</button>}
           {task.status === 'READY' && (Boolean(task.subtask_count) || Boolean(task.parent_task_id && task.approved_plan_revision)) && <button onClick={resume}>{t("app.resume_execution")}</button>}
-          {!validationApprovalPending && (task.status === 'FAILED' || (task.status === 'IN_PROGRESS' && task.stage === 'blocked')) && task.parent_task_id && task.approved_plan_revision
-            ? <button onClick={retry}>{t("app.retry_subtask")}</button>
+          {!validationApprovalPending && (task.status === 'FAILED' || (task.status === 'IN_PROGRESS' && task.stage === 'blocked')) && (task.parent_task_id || task.intervention) && task.approved_plan_revision
+            ? <button onClick={retry}>{task.intervention ? t('mac.retry') : t("app.retry_subtask")}</button>
             : task.status === 'FAILED' && <button onClick={rework}>{t("app.rework_from_original_request")}</button>}
           {(task.status === 'FAILED' || (task.status === 'IN_PROGRESS' && task.stage === 'blocked')) && <button onClick={reworkChat}>{t("app.discuti_e_correggi")}</button>}
           {task.delete_allowed && (confirmDelete
@@ -775,7 +805,7 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rew
           </dl>)}
           {validationApprovalPending && <div className="task-actions">
             {task.id === task.validation_amendment.parent_id ? <>
-              <button className="primary" onClick={approve}>{t('app.advisor_approve_validation')}</button>
+              <button className="primary" onClick={() => approve()}>{t('app.advisor_approve_validation')}</button>
               <button onClick={rejectValidationAmendment}>{t('app.advisor_reject_validation')}</button>
             </> : <button onClick={onOpenParent}>{t('app.advisor_open_parent_validation')}</button>}
           </div>}
@@ -821,6 +851,18 @@ function TaskDetail({ task, loadValidationLog, close, startPlanning, replan, rew
       </section>}
       <TaskGoal task={task} />
       <ModelCosts task={task} />
+      {!!task.idle_timeouts?.length && <section className="task-activity">
+        <h3>{t('timeout.heading')}</h3>
+        {task.idle_timeouts.map(event => <p className="timeline-row" key={event.sequence}>
+          <time dateTime={event.created_at}>{new Date(event.created_at).toLocaleString(getLocale())}</time>
+          <span>{t('timeout.detail', { id: event.task_id, profile: event.payload.profile, seconds: event.payload.timeout_seconds })}<br />
+            {event.payload.screenshot && event.task_id
+              ? <a href={`/api/tasks/${encodeURIComponent(event.task_id)}/timeouts/${event.sequence}/screenshot`}
+                  target="_blank" rel="noreferrer">{t('timeout.open')}</a>
+              : t('timeout.' + (event.payload.capture_error || 'failed'))}
+          </span>
+        </p>)}
+      </section>}
       {!!task.events?.length && <section className="task-activity"><h3>{t("app.activity")}</h3>{task.events.slice(0, 12).map((event) => {
         const summary = eventFailureReason(event) || (event.type === 'validation.completed'
           ? t("app.exit_code", { value: event.payload.exit_code ?? 'unknown', value1: event.payload.command || '' })

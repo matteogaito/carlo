@@ -7,6 +7,7 @@ import { ActionsView } from './ActionsView'
 import { DiscoveriesView } from './DiscoveriesView'
 import {
   AuthenticationRequired,
+  httpApi,
   type ActionCatalog,
   type ActionRun,
   type AgentProfileSettings,
@@ -160,6 +161,8 @@ const task: Task = {
 }
 
 const api: Api = {
+  ...httpApi,
+  workerStartup: async () => null,
   importDownload: async () => [],
   listDownloads: async () => ({ items: [], next_before: null }),
   listDiscoveryBinaries: async () => [],
@@ -1208,6 +1211,25 @@ describe('CARLO board', () => {
     expect(screen.getByText('ready')).toBeTruthy()
   })
 
+  it('keeps global credentials write-only and requires confirmation for a test deployment', async () => {
+    const project = { id: 1, name: 'Demo', key: 'DM', repository_path: '/demo', default_branch: 'main', integration_branch: 'carlo-Dev', validation_commands: [] }
+    const runPipeline = vi.fn<Api['runPipeline']>()
+    const actionApi: Api = {
+      ...api, runPipeline,
+      resources: async () => [{ id: 1, name: 'Zot', kind: 'registry', endpoint: 'zot.example.org', username: 'ci', is_default: true }],
+      previewPipeline: async () => ({ project_id: 1, commit: 'abc123', token: 'preview', pipeline: { environment: 'test', resources: {}, namespace: 'demo-test' } }),
+    }
+    render(<ActionsView api={actionApi} projects={[project]} event={null} setError={() => undefined} />)
+    await userEvent.click(screen.getByRole('button', {name: 'Resources'}))
+    await userEvent.click(await screen.findByRole('button', {name: 'Edit'}))
+    expect((screen.getByLabelText('Password or token') as HTMLInputElement).value).toBe('')
+    await userEvent.click(screen.getByRole('button', {name: 'Close'}))
+    await userEvent.click(screen.getByRole('button', {name: 'Deploy to test'}))
+    expect(await screen.findByText('demo-test')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', {name: 'Cancel'}))
+    expect(runPipeline).not.toHaveBeenCalled()
+  })
+
   it('shows runner management inside Actions', async () => {
     const runner: Runner = { id: null, name: 'local', type: 'local', enabled: true, last_check_ok: true }
     render(<App api={{ ...api, listRunners: async () => [runner] }} />)
@@ -1835,4 +1857,25 @@ describe('CARLO board', () => {
     const card = await screen.findByRole('button', { name: /CAR-1 Failed goal/ })
     expect(card.draggable).toBe(false)
   })
+})
+
+it('shows worker startup issues and keeps a paused task actionable after reload', async () => {
+  const paused: Task = { ...task, status: 'IN_PROGRESS', stage: 'blocked', approved_plan_revision: 1,
+    intervention: 'Check Accessibility for XCTest.', idle_timeouts: [
+      { type: 'agent.idle_timeout', sequence: 42, created_at: task.updated_at, task_id: 'CAR-2', discovery_id: null,
+        payload: { profile: 'advisor', timeout_seconds: 600, screenshot: 'test.png' } },
+    ] }
+  const retrySubtask = vi.fn(async () => paused)
+  render(<App api={{ ...api, retrySubtask,
+    workerStartup: async () => ({ type: 'worker.blocked', sequence: 1, created_at: task.updated_at,
+      task_id: null, discovery_id: null, payload: { mac_warning: 'Check Developer Mode', mac_checks: { developer_mode: false } } }),
+    listTasks: async () => [paused], getTask: async () => paused }} />)
+  expect(await screen.findByText(/Worker blocked/)).toBeTruthy()
+  expect(screen.getByText('Action required')).toBeTruthy()
+  expect(screen.getByRole('alert').textContent).toContain('Check Accessibility')
+  await userEvent.click(screen.getByRole('button', {name: 'Open CAR-1'}))
+  const image = await screen.findByRole('link', {name: 'Open desktop screenshot'})
+  expect(image.getAttribute('href')).toBe('/api/tasks/CAR-2/timeouts/42/screenshot')
+  await userEvent.click(await screen.findByRole('button', {name: 'Check again and resume'}))
+  expect(retrySubtask).toHaveBeenCalledWith('CAR-1')
 })

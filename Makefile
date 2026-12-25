@@ -26,7 +26,7 @@ prod-check:
 	cd backend && uv run python -m carlo.production
 
 mac-check:
-	cd backend && uv run python -c 'from carlo.production import report_macos_ui_automation; raise SystemExit(0 if report_macos_ui_automation() else 1)'
+	cd backend && uv run python -c 'from carlo.production import report_mac_checks; raise SystemExit(0 if report_mac_checks() else 1)'
 
 prod-api: build prod-check
 	cd backend && uv run uvicorn carlo.main:app --log-config logging.ini --host "$${CARLO_BIND_HOST:-127.0.0.1}" --port "$${CARLO_PORT:-8000}"

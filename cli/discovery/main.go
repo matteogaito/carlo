@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"golang.org/x/term"
 )
 
@@ -67,7 +69,8 @@ func run(ctx context.Context) error {
 		_ = api.request(logout, http.MethodPost, "/api/auth/logout", nil, nil)
 	}()
 
-	chat := chat{ctx: ctx, api: api, out: os.Stdout}
+	output := &bytes.Buffer{}
+	chat := chat{ctx: ctx, api: api, out: output}
 	if err := api.request(ctx, http.MethodGet, "/api/projects", nil, &chat.projects); err != nil {
 		return err
 	}
@@ -95,45 +98,13 @@ func run(ctx context.Context) error {
 		return err
 	}
 
-	lines := make(chan string)
-	go func() {
-		defer close(lines)
-		for input.Scan() {
-			select {
-			case <-ctx.Done():
-				return
-			case lines <- strings.TrimSpace(input.Text()):
-			}
-		}
-	}()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case e, ok := <-events:
-			if !ok {
-				return errors.New("flusso eventi chiuso")
-			}
-			if err := chat.handleEvent(e); err != nil {
-				if e.Type == "client.unauthorized" {
-					return err
-				}
-				chat.say("\n%s\n", err)
-			}
-		case line, ok := <-lines:
-			if !ok {
-				return input.Err()
-			}
-			if line == "" {
-				continue
-			}
-			quit, err := chat.command(line)
-			if err != nil {
-				chat.say("%s\n", err)
-			}
-			if quit {
-				return nil
-			}
-		}
+	ui := newTerminalUI(&chat, output, events)
+	_, err = tea.NewProgram(ui, tea.WithContext(ctx), tea.WithAltScreen()).Run()
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
+	if err != nil {
+		return err
+	}
+	return ui.err
 }

@@ -28,6 +28,7 @@ test("Discovery tool captures candidates while Carlo owns work packages", async 
   let tool;
   discoveryGuard({ on() {}, registerTool(value) { tool = value; } });
 
+  assert.ok(tool.parameters.properties.suggested_title);
   const proposal = tool.parameters.properties.task_proposals.items.properties;
   assert.ok(proposal.id);
   assert.equal(proposal.created_task_id, undefined);

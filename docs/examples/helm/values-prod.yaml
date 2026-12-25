@@ -1,0 +1,3 @@
+environment: prod
+host: demo
+replicas: 2

@@ -10,6 +10,7 @@ from .action_runner import ActionExecutor, ActionOrchestrator
 from .config import Settings
 from .db import make_engine, make_session_factory
 from .domain import TaskStatus
+from .macos import mac_checks
 from .discovery_runtime import DiscoveryRuntime
 from .maintenance import (
     ensure_managed_pi_packages,
@@ -86,6 +87,18 @@ async def _run_implementation_with_stop(
             await watcher
 
 
+async def wait_for_worker_ready(factory: async_sessionmaker[AsyncSession], pi_executable: str) -> None:
+    previous = None
+    while True:
+        previous = await record_startup(
+            factory, pi_executable, event_type="worker.started",
+            checks=await asyncio.to_thread(mac_checks), previous=previous,
+        )
+        if previous is None:
+            return
+        await asyncio.sleep(30)
+
+
 async def run() -> None:
     settings = Settings.from_env()
     engine = make_engine(settings)
@@ -117,6 +130,7 @@ async def run() -> None:
     orchestrator = Orchestrator(
         engine, factory,
         lambda task_id: _run_implementation_with_stop(factory, provider, pipeline.run, task_id),
+        Path(settings.artifact_root),
     )
     action_executor = ActionExecutor(
         factory,
@@ -126,9 +140,9 @@ async def run() -> None:
             Path(settings.ssh_known_hosts),
             connect_timeout=settings.ssh_connect_timeout,
         ),
+        cipher=cipher,
     )
     action_orchestrator = ActionOrchestrator(engine, factory, action_executor.run)
-    action_task = asyncio.create_task(_action_loop(action_orchestrator))
     discovery_runtime = DiscoveryRuntime(
         factory,
         provider,
@@ -160,13 +174,13 @@ async def run() -> None:
                 )
             )
         )
-    await record_startup(factory, settings.pi_executable, event_type="worker.started")
     if notifier is not None:
         notifier_task = asyncio.create_task(
             notification_loop(notifier, lambda: orchestrator.active_task_id)
         )
     else:
         logger.info("Telegram notifications disabled: configure token and chat ID")
+    await wait_for_worker_ready(factory, settings.pi_executable)
     await ensure_pi_resources(
         factory,
         "git",
@@ -174,6 +188,7 @@ async def run() -> None:
         lock_path,
     )
     await ensure_managed_pi_packages(factory, package_manager)
+    action_task = asyncio.create_task(_action_loop(action_orchestrator))
     await discovery_runtime.recover()
     discovery_task = asyncio.create_task(_discovery_loop(discovery_runtime))
     maintenance_task = asyncio.create_task(

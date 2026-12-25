@@ -44,22 +44,31 @@ type proposal struct {
 	CreatedTask     string     `json:"created_task_id"`
 }
 
+type planDelivery struct {
+	Summary     string   `json:"summary"`
+	Evidence    []string `json:"evidence"`
+	Outputs     []string `json:"outputs"`
+	Commands    []string `json:"commands"`
+	Integration []string `json:"integration_commands"`
+	Artifacts   []struct {
+		Path  string `json:"path"`
+		Label string `json:"label"`
+	} `json:"artifacts"`
+}
+
 type planDraft struct {
 	Brief    string `json:"brief_markdown"`
 	Plan     string `json:"plan_markdown"`
 	Metadata struct {
-		Delivery struct {
-			Summary   string   `json:"summary"`
-			Outputs   []string `json:"outputs"`
-			Artifacts []struct {
-				Path string `json:"path"`
-			} `json:"artifacts"`
-		} `json:"delivery"`
-		Checks   []string `json:"validation_commands"`
+		Delivery planDelivery `json:"delivery"`
+		Checks   []string     `json:"validation_commands"`
 		Children []struct {
-			Title      string   `json:"title"`
-			Objective  string   `json:"objective"`
-			Acceptance []string `json:"done_when"`
+			Title       string       `json:"title"`
+			Objective   string       `json:"objective"`
+			Interfaces  []string     `json:"interfaces"`
+			Constraints []string     `json:"constraints"`
+			Acceptance  []string     `json:"done_when"`
+			Delivery    planDelivery `json:"delivery"`
 		} `json:"implementation_tasks"`
 	} `json:"metadata"`
 }
@@ -79,6 +88,11 @@ type discovery struct {
 
 func (d discovery) busy() bool {
 	return d.Turn != nil && (d.Turn.Status == "RUNNING" || d.Turn.Status == "QUEUED")
+}
+
+func (d discovery) ready(p proposal) bool {
+	return d.Status == "OPEN" && !d.busy() && p.CreatedTask == "" && p.Draft != nil &&
+		p.DraftSource != "" && p.PlanningError == "" && p.ValidationError == "" && d.ReviewTokens[p.ID] != ""
 }
 
 type createdTask struct {

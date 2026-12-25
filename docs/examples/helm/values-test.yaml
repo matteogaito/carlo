@@ -1,0 +1,6 @@
+environment: test
+host: demo-test
+replicas: 1
+common:
+  env:
+    LOG_LEVEL: debug

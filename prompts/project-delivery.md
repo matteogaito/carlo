@@ -70,6 +70,32 @@ separate data, and restart disabled. Tear down the exact test project after
 success, failure, cancellation, and timeout. Ensure the cleanup still runs if
 the test process is terminated. Keep reports and diagnostic data available.
 
+## Kubernetes delivery
+
+When planning a Kubernetes release, preserve existing project conventions.
+For new deployments use a versioned Helm chart in `deploy/helm`. Put shared
+settings in `values.yaml` and only differences in `values-test.yaml` and
+`values-prod.yaml`. Prefer named maps for shared variables. Derive fields
+from the merged values in templates. Limit `tpl` to reviewed chart expressions
+and keep credentials out of values. The managed release requires a root
+Dockerfile and a Deployment named after the Helm release. Use the complete
+`.Values.image` digest reference and the release namespace. Keep the chart
+self-contained. Check both profiles with `helm lint` and
+`helm template` using a placeholder image digest and no cluster credentials.
+
+Ask during planning whether to include a post-task test deployment. Record
+the answer and target in the plan. Keep publishing and deployment out of
+task validation. For an approved test release, run tests on the validated
+commit first. Only on success, build in a temporary Kubernetes Job, push to
+Zot, deploy by digest to `<project>-test` and verify rollout. The build
+cluster can differ from the target. Honor explicit namespace overrides.
+
+An omitted environment means production, with namespace `<project>`.
+Reject unknown environments. Production always requires a separate manual
+Action with explicit confirmation. Promote the verified test digest and
+chart revision with production values, then check rollout. Never rebuild
+on promotion or fall back to production when test is unavailable.
+
 ## Downloadable deliveries
 
 For an application with a locally usable package on the verified target, plan a

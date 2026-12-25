@@ -104,3 +104,18 @@ test("keeps small PNGs and converts large Pi reads to bounded JPEGs on macOS", {
   assert.equal(corrupt.content[0].type, "text");
   assert.match(corrupt.content[0].text, /original image remains/);
 });
+
+test('stops privilege requests before bash, including compound commands, while allowing status checks', () => {
+  const handlers = {};
+  guard({ on(name, handler) { handlers[name] = handler; } });
+  let aborted = 0;
+  const call = command => handlers.tool_call({ toolName: 'bash', input: {command} }, {abort() { aborted++; }});
+  for (const command of ['id; sudo -n /usr/sbin/DevToolsSecurity -enable', 'true && /usr/bin/security authorize -u com.apple.dt.debug',
+    'automationmodetool enable-automationmode-without-authentication', '/usr/sbin/DevToolsSecurity -enable',
+    'dseditgroup -o edit -a carlo -t user admin', 'tccutil reset Accessibility']) {
+    assert.equal(call(command).block, true);
+  }
+  assert.equal(aborted, 6);
+  for (const command of ['id -Gn', '/usr/sbin/DevToolsSecurity -status', '/usr/bin/automationmodetool',
+    'security find-identity -p codesigning', 'make test-ui']) assert.equal(call(command), undefined);
+});

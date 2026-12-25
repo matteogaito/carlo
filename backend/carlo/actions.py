@@ -40,6 +40,7 @@ class ActionCatalog:
     branch: str | None
     dirty_paths: tuple[str, ...]
     actions: dict[str, ActionDefinition]
+    workflows: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,12 +128,17 @@ async def load_catalog(project: Project) -> ActionCatalog:
     dirty_paths = tuple(
         _status_path(line) for line in status.splitlines() if len(line) >= 4
     )
-    source = await _git(repository, "show", "HEAD:carlo-actions.yaml")
+    files = (await _git(repository, "ls-tree", "--name-only", commit_sha,
+                        "carlo-actions.yaml", ".github/workflows/")).splitlines()
+    actions = {}
+    if "carlo-actions.yaml" in files:
+        actions = parse_catalog(await _git(repository, "show", f"{commit_sha}:carlo-actions.yaml"))
     return ActionCatalog(
         commit_sha=commit_sha,
         branch=branch or None,
         dirty_paths=dirty_paths,
-        actions=parse_catalog(source),
+        actions=actions,
+        workflows=tuple(path for path in files if re.fullmatch(r"\.github/workflows/[\w. -]{1,120}\.ya?ml", path)),
     )
 
 

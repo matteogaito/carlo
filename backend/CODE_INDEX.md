@@ -42,6 +42,7 @@ before planning; `discovery.turn.completed` means the complete turn has finished
 
 - Live cursor and disconnect: `carlo/api.py::events_socket`
 - Whole-turn cancellation: `carlo/discovery_runtime.py::DiscoveryRuntime.run_next`, `_run`, `_complete`
+- Discovery titles and terminal review: `carlo/api.py::create_discovery`, `carlo/discovery_runtime.py::DiscoveryRuntime._complete`, `../cli/discovery/terminal.go`
 - Stop request: `carlo/api.py::stop_discovery`
 - Live/replay and cancellation checks: `tests/test_events.py`, `tests/test_discovery_runtime.py::test_stop_interrupts_silent_reasoning_and_candidate_planning`
 
@@ -173,6 +174,14 @@ paginated Download catalog; no source directory is exposed over HTTP.
 - Explicit legacy-file import, without a validation claim: `carlo/api.py::import_download`
 - Manual integration commands: `carlo/actions.py::load_catalog` and `carlo/action_runner.py::ActionExecutor`; project definitions live in committed `carlo-actions.yaml`.
 
+## Action pipelines
+
+The existing Action queue runs explicit GitHub workflows and managed test and production releases.
+`carlo/resources.py` handles inventory, encryption, project bindings and probes.
+`carlo/pipelines.py` handles plan approval, checkpoint dispatch, preview and failure review.
+`carlo/pipeline_runner.py` executes act, BuildKit Jobs, Helm and rollout checks.
+See `tests/test_pipelines.py` and `../docs/operations.md`.
+
 ## Project file browsing
 
 The authenticated Project API reads the local working copy, including uncommitted files. Git ignore rules, hidden-path exclusions and symlink rejection apply both to discovery and reads; previews are bounded UTF-8 text.
@@ -288,12 +297,15 @@ Pi sessions disable global skill discovery while keeping Carlo's explicit profil
 
 ## macOS unattended UI-test setup
 
-Production checks and deployment report the UI automation authentication gate;
-`make mac-check` also allows checking it before deployment and exits nonzero for
-missing/unknown readiness. Checks are read-only, bounded to five seconds and
-skip macOS commands on Linux. App-management, Accessibility and keychain grants
-remain explicit manual checks, with the effective interpreter path displayed.
+`carlo/worker.py::wait_for_worker_ready` blocks dispatch until Pi, the required
+local providers and macOS checks pass. The board and Telegram show transitions
+between `worker.blocked` and `worker.started`. A native UI
+validation blocked by host permissions can resume on the saved checkout.
+App Management, runner Accessibility and keychain grants remain process-specific.
 
-- Status and report: `carlo/production.py::report_macos_ui_automation`
+- Pi idle timeout evidence: `carlo/macos.py::capture_desktop`, `carlo/agent_activity.py::record_agent_event`, `GET /api/tasks/{task_id}/timeouts/{sequence}/screenshot`
+- Startup snapshot: `carlo/maintenance.py::record_startup`, `GET /api/settings/worker-startup`
+- Host checks and intervention signals: `carlo/macos.py`, `carlo/orchestrator.py::Orchestrator.run_next`
+- Status and report: `carlo/production.py::report_mac_checks`
 - Deploy integration: `carlo/production.py::main`, `scripts/carlo-service.sh::check`
-- Operator commands: `Makefile::mac-check`, `README.md::macOS permissions for app builds and UI tests`
+- Operator commands: `Makefile::mac-check`, `docs/operations.md::macOS permissions for app builds and UI tests`

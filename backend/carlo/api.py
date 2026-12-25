@@ -28,6 +28,9 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -38,10 +41,11 @@ from starlette.staticfiles import StaticFiles
 from .auth import InvalidCredentials, LoginThrottled, login, resolve_session, revoke_session
 from .subscription_auth import SubscriptionAuth, SubscriptionAuthError, KIND as SUBSCRIPTION_KIND, SLUG as SUBSCRIPTION_SLUG
 from .actions import ActionConfigError, load_catalog, preflight
+from . import pipelines, resources
 from .config import Settings
 from .execution_policy import normalize_execution_policy
 from .validation_review import AMENDMENT, pending_validation_amendment
-from .agent_activity import record_agent_event, record_agent_selection, summarize_agent_executions
+from .agent_activity import TASK_AGENT_EVENTS, record_agent_event, record_agent_selection, summarize_agent_executions
 from .model_usage import model_pricing, record_model_usage, recover_model_usage, summarize_model_usage
 from .model_providers import (
     CredentialCipher,
@@ -150,15 +154,24 @@ class TaskReorder(BaseModel):
 
 class DiscoveryCreate(BaseModel):
     project_id: int
-    title: str = Field(min_length=1, max_length=240)
     message: str = Field(min_length=1, max_length=1024 * 1024)
+    title: str | None = Field(default=None, max_length=240)
 
 
 class DiscoveryMessageCreate(BaseModel):
     content: str = Field(min_length=1, max_length=1024 * 1024)
 
 
+class PipelineRequest(BaseModel):
+    environment: Literal["test", "prod"] | None = None
+    workflow: str | None = Field(default=None, min_length=1)
+    source: int | None = Field(default=None, gt=0)
+    token: str = ""
+    confirm_production: bool = Field(False, strict=True)
+
+
 class DiscoveryTaskCreate(BaseModel):
+    deploy_test: bool = Field(False, strict=True)
     proposal_ids: list[str] = []
     review_tokens: dict[str, str] | None = None
 
@@ -172,6 +185,7 @@ class ReplanRequest(BaseModel):
 
 
 class Approval(BaseModel):
+    deploy_test: bool = Field(False, strict=True)
     revision: int
     version: int
     accept: bool = True
@@ -792,6 +806,13 @@ def create_app(
     app = FastAPI(title="CARLO v3", lifespan=lifespan)
     app.state.subscription_auth = subscription_auth
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_errors(request: Request, error: RequestValidationError):
+        if request.url.path.startswith("/api/pipeline-resources"):
+            # FastAPI validation details can include the submitted secret.
+            return JSONResponse(status_code=422, content={"detail": "Invalid pipeline resource"})
+        return await request_validation_exception_handler(request, error)
+
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         try:
@@ -1178,6 +1199,88 @@ def create_app(
         await session.refresh(runner)
         return _runner_view(runner)
 
+    @api.get("/pipeline-resources")
+    async def list_resources(session: AsyncSession = Depends(get_session)):
+        return [resources.view(item) for item in await resources.inventory(session)]
+
+    @api.post("/pipeline-resources", status_code=201)
+    async def add_resource(payload: resources.ResourceInput, session: AsyncSession = Depends(get_session)):
+        return await resources.save_resource(session, payload, credential_cipher)
+
+    @api.put("/pipeline-resources/{resource_id}")
+    async def edit_resource(resource_id: int, payload: resources.ResourceInput,
+                            session: AsyncSession = Depends(get_session)):
+        return await resources.save_resource(session, payload, credential_cipher, resource_id)
+
+    @api.delete("/pipeline-resources/{resource_id}", status_code=204)
+    async def delete_resource(resource_id: int, session: AsyncSession = Depends(get_session)):
+        item = await resources.resource(session, resource_id)
+        for project in await session.scalars(select(Project)):
+            config = resources.bindings(project)
+            if resource_id in [config.registry, config.build, config.test, config.prod, *config.inputs]:
+                raise HTTPException(409, f"Resource selected by {project.name}")
+        await session.delete(item)
+        await session.commit()
+        return Response(status_code=204)
+
+    @api.post("/pipeline-resources/{resource_id}/test")
+    async def probe_resource(resource_id: int, namespace: str = Query("default", pattern=resources.DNS, max_length=63),
+                             session: AsyncSession = Depends(get_session)):
+        return await resources.probe(await resources.resource(session, resource_id), credential_cipher, namespace)
+
+    async def pipeline_project(session, project_id):
+        project = await session.get(Project, project_id)
+        if project is None:
+            raise HTTPException(404, "project not found")
+        return project
+
+    @api.get("/projects/{project_id}/pipeline")
+    async def get_pipeline(project_id: int, session: AsyncSession = Depends(get_session)):
+        project = await pipeline_project(session, project_id)
+        return {"config": resources.bindings(project), "release": resources.release_name(project)}
+
+    @api.put("/projects/{project_id}/pipeline")
+    async def save_pipeline(project_id: int, payload: resources.Bindings,
+                            session: AsyncSession = Depends(get_session)):
+        project = await pipeline_project(session, project_id)
+        items = await resources.inventory(session)
+        for slot in ("registry", "test", "prod", "build"):
+            if getattr(payload, slot) is not None:
+                resources.selected(items, payload, slot)
+        resources.inputs(items, payload)
+        name = resources.release_name(project)
+        if (payload.test_namespace or name + "-test") == (payload.prod_namespace or name):
+            raise HTTPException(422, "Test and production require distinct namespaces")
+        project.policies = {**project.policies, "cicd": payload.model_dump()}
+        await session.commit()
+        return payload
+
+    @api.post("/projects/{project_id}/pipeline/preview")
+    async def preview_pipeline(project_id: int, payload: PipelineRequest,
+                               session: AsyncSession = Depends(get_session)):
+        if payload.workflow is not None:
+            if payload.source is not None or payload.environment is not None:
+                raise HTTPException(422, "Choose one pipeline")
+        elif payload.environment != "test" and payload.source is None:
+            raise HTTPException(409, "Production requires a verified test run")
+        elif payload.environment == "test" and payload.source is not None:
+            raise HTTPException(422, "Test builds cannot promote an image")
+        return await pipelines.preview(session, await pipeline_project(session, project_id),
+                                       payload.workflow, payload.source)
+
+    @api.post("/projects/{project_id}/pipeline/runs", status_code=201)
+    async def run_pipeline(project_id: int, payload: PipelineRequest, user: User = Depends(require_admin),
+                           session: AsyncSession = Depends(get_session)):
+        preview = await preview_pipeline(project_id, payload, session)
+        if preview["token"] != payload.token:
+            raise HTTPException(409, "Pipeline changed, review again")
+        if payload.source is not None and payload.confirm_production is not True:
+            raise HTTPException(409, "Explicit production confirmation required")
+        run = await pipelines.enqueue(session, project_id, preview["commit"], user.id,
+                                      Path(settings.artifact_root), preview["pipeline"])
+        await session.commit()
+        return _action_run_view(run)
+
     @api.get("/projects/{project_id}/actions")
     async def project_actions(
         project_id: int, session: AsyncSession = Depends(get_session)
@@ -1201,6 +1304,7 @@ def create_app(
             "commit_sha": catalog.commit_sha,
             "branch": catalog.branch,
             "dirty_paths": list(catalog.dirty_paths),
+            "workflows": catalog.workflows,
             "actions": [
                 {"key": action.key, **action.snapshot()}
                 for action in sorted(catalog.actions.values(), key=lambda item: item.key)
@@ -1402,6 +1506,13 @@ def create_app(
         models = {model.id: model for model in (await session.scalars(select(AvailableModel))).all()}
         runtime = await _pi_settings(session)
         return [_profile_view(profile, models.get(profile.available_model_id), runtime) for profile in profiles]
+
+    @api.get("/settings/worker-startup")
+    async def worker_startup(session: AsyncSession = Depends(get_session)) -> dict | None:
+        event = await session.scalar(select(Event).where(
+            Event.type.in_(("worker.started", "worker.blocked"))
+        ).order_by(Event.sequence.desc()).limit(1))
+        return _event_view(event) if event else None
 
     @api.get("/settings/skills")
     async def list_skills() -> list[dict[str, Any]]:
@@ -1970,12 +2081,13 @@ def create_app(
         if project is None:
             raise HTTPException(404, "project not found")
         profile = await _profile(session, "plan")
+        title = (payload.title or "").strip()
         discovery = Discovery(
             project=project,
-            title=payload.title,
+            title=title or " ".join(payload.message[:240].split())[:100] or "Discovery",
             profile_id=profile.id,
             provider_session_id=f"discovery-{uuid4().hex}",
-            state=_empty_discovery_state(),
+            state=_empty_discovery_state() if title else {**_empty_discovery_state(), "auto_title_pending": True},
             memory_path="pending",
         )
         session.add(discovery)
@@ -2224,6 +2336,7 @@ def create_app(
     async def create_discovery_tasks(
         discovery_id: int,
         payload: DiscoveryTaskCreate,
+        user: User = Depends(require_admin),
         session: AsyncSession = Depends(get_session),
     ) -> list[dict[str, Any]]:
         discovery = await _discovery_or_404(session, discovery_id, lock=True)
@@ -2309,6 +2422,8 @@ def create_app(
                     metadata_json=plan_payload.metadata.model_dump(),
                 )
                 session.add_all([revision, Event(task=task, type="planning.completed", payload={"revision": 1})])
+                if payload.deploy_test:
+                    await pipelines.authorize(session, task, revision, user)
                 await approve_plan_revision(session, task, revision)
                 await session.execute(update(Event).where(
                     Event.discovery_id == discovery.id,
@@ -2600,6 +2715,21 @@ def create_app(
                     return report
         return await asyncio.to_thread(read_report, directory)
 
+    @api.get("/tasks/{task_id}/timeouts/{sequence}/screenshot")
+    async def timeout_screenshot(
+        task_id: str, sequence: int, session: AsyncSession = Depends(get_session),
+    ) -> FileResponse:
+        event = await session.scalar(select(Event).where(
+            Event.task_id == task_id, Event.sequence == sequence, Event.type == "agent.idle_timeout",
+        ))
+        name = event.payload.get("screenshot") if event else None
+        directory = Path(settings.artifact_root).resolve() / task_id / "timeouts"
+        image = screenshot_file(directory, name) if isinstance(name, str) and re.fullmatch(r"[a-f0-9]{32}\.png", name) else None
+        if image is None:
+            raise HTTPException(404, "Timeout screenshot unavailable")
+        return FileResponse(image, media_type="image/png",
+                            headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
     @api.get("/tasks/{task_id}/validations/{validation_id}/report/screenshots/{name:path}")
     async def validation_screenshot(
         task_id: str, validation_id: int, name: str,
@@ -2731,8 +2861,8 @@ def create_app(
             if provider_event.get("type") == "agent.selected":
                 await record_agent_selection(session, task.id, provider_event["payload"])
                 return
-            if provider_event.get("type") in {"agent.execution_completed", "agent.execution_failed"}:
-                await record_agent_event(session, task.id, provider_event)
+            if provider_event.get("type") in TASK_AGENT_EVENTS:
+                await record_agent_event(session, task.id, provider_event, artifact_root=Path(settings.artifact_root))
                 return
             activity = _planning_activity(provider_event)
             if activity is None or (activity[0] == "planning.drafting" and drafting_announced):
@@ -3114,12 +3244,10 @@ def create_app(
         )
         if task is None:
             raise HTTPException(404, "task not found")
-        if (
-            task.parent_task_id is None
-            or task.approved_plan_revision is None
-        ):
+        intervention = await _pending_intervention(session, task)
+        if (task.parent_task_id is None and not intervention) or task.approved_plan_revision is None:
             raise HTTPException(409, "subtask has no reusable execution state")
-        if await pending_validation_amendment(session, task.parent_task_id):
+        if await pending_validation_amendment(session, task.parent_task_id or task.id):
             raise HTTPException(409, "review the pending parent validation amendment first")
         pending_plan = await session.scalar(
             select(PlanRevision)
@@ -3141,7 +3269,7 @@ def create_app(
         except InvalidTransition as error:
             raise HTTPException(409, str(error)) from error
         parent = await session.scalar(
-            select(Task).where(Task.id == task.parent_task_id).with_for_update()
+            select(Task).where(Task.id == (task.parent_task_id or task.id)).with_for_update()
         )
         if parent is None:
             raise HTTPException(409, "subtask parent is missing")
@@ -3169,8 +3297,11 @@ def create_app(
             task.worktree_path = None
             task.checkpoint_sha = None
         task.version += 1
-        parent.status, parent.stage = TaskStatus.IN_PROGRESS, TaskStage.IMPLEMENTING
-        parent.version += 1
+        if intervention and intervention.get("resume_validation") and not fresh_checkout:
+            task.status, task.stage = TaskStatus.IN_PROGRESS, TaskStage.VALIDATING
+        if task.parent_task_id:
+            parent.status, parent.stage = TaskStatus.IN_PROGRESS, TaskStage.IMPLEMENTING
+            parent.version += 1
         session.add(
             Event(
                 task=task,
@@ -3187,9 +3318,8 @@ def create_app(
                 },
             )
         )
-        session.add(
-            Event(task=parent, type="subtasks.resumed", payload={"child": task.id})
-        )
+        if task.parent_task_id:
+            session.add(Event(task=parent, type="subtasks.resumed", payload={"child": task.id}))
         await session.commit()
         return await _task_view(session, task)
 
@@ -3305,6 +3435,7 @@ def create_app(
     async def approve_plan(
         task_id: str,
         payload: Approval,
+        user: User = Depends(require_admin),
         session: AsyncSession = Depends(get_session),
     ) -> dict[str, Any]:
         task = await _task_or_404(session, task_id, lock=True)
@@ -3348,6 +3479,8 @@ def create_app(
             )
         ):
             raise HTTPException(409, "subtasks changed and cannot be replaced")
+        if payload.deploy_test:
+            await pipelines.authorize(session, task, plan, user)
         try:
             await approve_plan_revision(session, task, plan, existing=existing, is_replan=is_replan)
         except InvalidTransition as error:
@@ -3846,6 +3979,17 @@ def _user_view(user: User) -> dict[str, str]:
     return {"username": user.username, "role": user.role}
 
 
+async def _pending_intervention(session: AsyncSession, task: Task) -> dict | None:
+    if task.stage != TaskStage.BLOCKED or task.status != TaskStatus.IN_PROGRESS or task.superseded_at:
+        return None
+    payload = await session.scalar(select(Event.payload).where(
+        Event.task_id == task.id, Event.type == "execution.blocked",
+    ).order_by(Event.sequence.desc()).limit(1))
+    if payload and payload.get("intervention") and payload.get("version") == task.version:
+        return payload
+    return None
+
+
 async def _task_view(
     session: AsyncSession, task: Task, detail: bool = False
 ) -> dict[str, Any]:
@@ -3911,6 +4055,8 @@ async def _task_view(
             "approved_at": plan.approved_at,
         },
     }
+    if intervention := await _pending_intervention(session, task):
+        view["intervention"] = intervention["reason"]
     if not detail:
         return view
     parent_id = task.parent_task_id or task.id
@@ -3941,6 +4087,10 @@ async def _task_view(
     measured_ids = [task.id]
     if task.parent_task_id is None:
         measured_ids.extend(child.id for child in all_children)
+    view["idle_timeouts"] = [_event_view(event) for event in await session.scalars(
+        select(Event).where(Event.task_id.in_(measured_ids), Event.type == "agent.idle_timeout")
+        .order_by(Event.sequence.desc())
+    )]
     metric_events = (
         await session.scalars(
             select(Event).where(

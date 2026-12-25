@@ -75,6 +75,7 @@ export interface Plan {
     title?: string
     description?: string
     key_points?: string[]
+    pipeline?: Pipeline
     child_delivery?: TaskDelivery | null
     implementation_tasks?: (ImplementationTask | FeatureTask)[]
     technical_packages?: ImplementationTask[]
@@ -103,6 +104,7 @@ export interface AgentExecution {
 }
 
 export interface Task {
+  intervention?: string
   id: string
   project_id: number
   title: string
@@ -201,6 +203,7 @@ export interface Task {
     created_at: string
   }[]
   events?: Event[]
+  idle_timeouts?: Event[]
   scope_warnings?: Event[]
   start_checkpoint_sha?: string | null
   model_cost?: {
@@ -315,7 +318,47 @@ export interface Event {
   created_at: string
 }
 
+export type PipelineResource = {
+  id: number
+  name: string
+  kind: 'kubernetes' | 'registry' | 'variable' | 'secret' | 'file'
+  endpoint?: string
+  username?: string
+  value?: string
+  tags?: string[]
+  is_default: boolean
+}
+
+export type PipelineConfig = {
+  registry: number | null
+  build: number | null
+  test: number | null
+  prod: number | null
+  build_namespace: string
+  test_namespace: string | null
+  prod_namespace: string | null
+  inputs: number[]
+}
+
+export type Pipeline = {
+  environment: 'prod' | 'test' | 'workflow'
+  resources: Record<string, { name: string }>
+  namespace?: string
+  build_namespace?: string
+  workflow?: string
+  task_id?: string
+  source?: number
+  image?: string
+  verified?: boolean
+  review_id?: number
+  artifacts?: string[]
+  jobs?: {name: string; result: string; steps: {name: string; result: string; ms: number}[]}[]
+}
+export type PipelineRequest = {environment?: 'test' | 'prod'; workflow?: string; source?: number}
+export type PipelinePreview = {pipeline: Pipeline; project_id: number; commit: string; token: string}
+
 export interface ActionDefinition {
+  pipeline?: Pipeline
   key: string
   name: string
   runner: string
@@ -329,6 +372,7 @@ export interface ActionCatalog {
   branch: string | null
   dirty_paths: string[]
   actions: ActionDefinition[]
+  workflows?: string[]
   error: string | null
 }
 
@@ -529,6 +573,7 @@ export type TestReport = {
 }
 
 export interface Api {
+  workerStartup(): Promise<Event | null>
   importDownload(projectId: number, input: { task_id: string; path: string; label: string; instructions: string }): Promise<DownloadArtifact[]>
   listDownloads(projectId?: number, taskId?: string, before?: number): Promise<{ items: DownloadArtifact[]; next_before: number | null }>
   listDiscoveryBinaries(): Promise<DiscoveryBinary[]>
@@ -541,13 +586,13 @@ export interface Api {
   listTasks(): Promise<Task[]>
   listDiscoveries(projectId?: number): Promise<Discovery[]>
   getDiscovery(id: number): Promise<Discovery>
-  createDiscovery(input: { project_id: number; title: string; message: string }): Promise<Discovery>
+  createDiscovery(input: { project_id: number; title?: string; message: string }): Promise<Discovery>
   sendDiscoveryMessage(id: number, content: string, files?: File[]): Promise<Discovery>
   uploadDiscoveryScreenshot(id: number, file: File): Promise<Discovery>
   stopDiscovery(id: number): Promise<Discovery>
   closeDiscovery(id: number): Promise<Discovery>
   deleteDiscovery(id: number): Promise<void>
-  createDiscoveryTasks(id: number, proposalIds?: string[]): Promise<Task[]>
+  createDiscoveryTasks(id: number, proposalIds?: string[], deployTest?: boolean): Promise<Task[]>
   reworkChat(taskId: string): Promise<Discovery>
   applyDiscoveryFix(id: number): Promise<Task>
   getTask(id: string): Promise<Task>
@@ -566,7 +611,15 @@ export interface Api {
   resumeTask(id: string): Promise<Task>
   reorderTasks(taskIds: string[]): Promise<Task[]>
   answerPlanning(id: string, answer: string): Promise<Task>
-  approvePlan(id: string, revision: number, version: number, accept?: boolean): Promise<Task>
+  approvePlan(id: string, revision: number, version: number, accept?: boolean, deployTest?: boolean): Promise<Task>
+  resources(): Promise<PipelineResource[]>
+  saveResource(input: Omit<PipelineResource, 'id'> & {encoded?: boolean}, id?: number): Promise<PipelineResource>
+  deleteResource(id: number): Promise<void>
+  testResource(id: number, namespace: string): Promise<{ok: boolean; build?: boolean; deploy?: boolean}>
+  pipeline(projectId: number): Promise<{config: PipelineConfig; release: string}>
+  savePipeline(projectId: number, input: PipelineConfig): Promise<PipelineConfig>
+  previewPipeline(projectId: number, input: PipelineRequest): Promise<PipelinePreview>
+  runPipeline(projectId: number, input: PipelineRequest & { token: string; confirm_production?: true }): Promise<ActionRun>
   listProjectActions(projectId: number): Promise<ActionCatalog>
   listActionRuns(projectId?: number): Promise<ActionRun[]>
   getActionRun(id: number): Promise<ActionRun>
@@ -644,6 +697,7 @@ export const httpApi: Api = {
   }, false),
   logout: () => request('/api/auth/logout', { method: 'POST' }),
   listProjects: () => request('/api/projects'),
+  workerStartup: () => request('/api/settings/worker-startup'),
   listProjectFiles: (id) => request(`/api/projects/${id}/files`),
   getProjectFile: (id, path) => request(`/api/projects/${id}/file?path=${encodeURIComponent(path)}`),
   listTasks: () => request('/api/tasks'),
@@ -665,7 +719,7 @@ export const httpApi: Api = {
   stopDiscovery: (id) => request(`/api/discoveries/${id}/stop`, { method: 'POST' }),
   closeDiscovery: (id) => request(`/api/discoveries/${id}/close`, { method: 'POST' }),
   deleteDiscovery: (id) => request(`/api/discoveries/${id}`, { method: 'DELETE' }),
-  createDiscoveryTasks: (id, proposalIds = []) => request(`/api/discoveries/${id}/tasks`, { method: 'POST', body: JSON.stringify({ proposal_ids: proposalIds }) }),
+  createDiscoveryTasks: (id, proposalIds = [], deployTest) => request(`/api/discoveries/${id}/tasks`, { method: 'POST', body: JSON.stringify({ proposal_ids: proposalIds, deploy_test: deployTest }) }),
   reworkChat: (taskId) => request(`/api/tasks/${taskId}/rework-chat`, { method: 'POST' }),
   applyDiscoveryFix: (id) => request(`/api/discoveries/${id}/apply-fix`, { method: 'POST' }),
   getTask: (id) => request(`/api/tasks/${id}`),
@@ -688,10 +742,18 @@ export const httpApi: Api = {
   resumeTask: (id) => request(`/api/tasks/${id}/resume`, { method: 'POST' }),
   reorderTasks: (taskIds) => request('/api/tasks/reorder', { method: 'POST', body: JSON.stringify({ task_ids: taskIds }) }),
   answerPlanning: (id, answer) => request(`/api/tasks/${id}/plan/answer`, { method: 'POST', body: JSON.stringify({ answer }) }),
-  approvePlan: (id, revision, version, accept) => request(`/api/tasks/${id}/approve`, {
+  approvePlan: (id, revision, version, accept, deployTest) => request(`/api/tasks/${id}/approve`, {
     method: 'POST',
-    body: JSON.stringify({ revision, version, accept }),
+    body: JSON.stringify({ revision, version, accept, deploy_test: deployTest }),
   }),
+  resources: () => request('/api/pipeline-resources'),
+  saveResource: (input, id) => request(id ? `/api/pipeline-resources/${id}` : '/api/pipeline-resources', {method: id ? 'PUT' : 'POST', body: JSON.stringify(input)}),
+  deleteResource: id => request(`/api/pipeline-resources/${id}`, {method: 'DELETE'}),
+  testResource: (id, ns) => request(`/api/pipeline-resources/${id}/test?namespace=${encodeURIComponent(ns)}`, {method: 'POST'}),
+  pipeline: id => request(`/api/projects/${id}/pipeline`),
+  savePipeline: (id, input) => request(`/api/projects/${id}/pipeline`, {method: 'PUT', body: JSON.stringify(input)}),
+  previewPipeline: (id, input) => request(`/api/projects/${id}/pipeline/preview`, {method: 'POST', body: JSON.stringify(input)}),
+  runPipeline: (id, input) => request(`/api/projects/${id}/pipeline/runs`, {method: 'POST', body: JSON.stringify(input)}),
   listProjectActions: (projectId) => request(`/api/projects/${projectId}/actions`),
   listActionRuns: (projectId) => request(`/api/action-runs${projectId ? `?project_id=${projectId}` : ''}`),
   getActionRun: (id) => request(`/api/action-runs/${id}`),

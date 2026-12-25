@@ -1,13 +1,19 @@
-from typing import Any
+import asyncio
 from dataclasses import asdict, is_dataclass
 import hashlib
 import json
 import re
+from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from .macos import capture_desktop
 from .models import Discovery, Event, Task
+
+
+TASK_AGENT_EVENTS = {"agent.execution_completed", "agent.execution_failed", "agent.idle_timeout"}
 
 
 def public_metadata(value: Any) -> Any:
@@ -91,14 +97,17 @@ async def record_agent_selection(
 
 
 async def record_agent_event(session: AsyncSession, task_id: str, event: dict,
-                             discovery_id: int | None = None) -> None:
-    if event.get("type") not in {"agent.execution_completed", "agent.execution_failed"}:
+                             discovery_id: int | None = None, *, artifact_root: Path | None = None) -> None:
+    if event.get("type") not in TASK_AGENT_EVENTS:
         return
     task = await session.get(Task, task_id)
     if task is None:
         return
-    session.add(Event(task_id=task_id, discovery_id=discovery_id, type=event["type"],
-                      payload={**event["payload"], "task_id": task_id, "parent_task_id": task.parent_task_id}))
+    payload = {**event["payload"], "task_id": task_id, "parent_task_id": task.parent_task_id}
+    if event["type"] == "agent.idle_timeout" and artifact_root is not None:
+        directory = artifact_root.resolve() / task.id / "timeouts"
+        payload.update(await asyncio.to_thread(capture_desktop, directory))
+    session.add(Event(task_id=task_id, discovery_id=discovery_id, type=event["type"], payload=payload))
     await session.commit()
 
 

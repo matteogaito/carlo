@@ -1,9 +1,9 @@
 from pathlib import Path
-import subprocess
 import sys
 from urllib.parse import urlparse
 
 from .config import Settings
+from .macos import automation_ready, mac_checks, warnings
 
 
 def validate_production_settings(settings: Settings) -> None:
@@ -33,29 +33,35 @@ def validate_production_settings(settings: Settings) -> None:
 def report_macos_ui_automation() -> bool:
     if sys.platform != "darwin":
         return True
-    ready = False
-    try:
-        result = subprocess.run(
-            ["/usr/bin/automationmodetool"], capture_output=True, text=True, timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        print("WARNING: Could not verify macOS UI automation authentication.")
+    ready = automation_ready()
+    if ready:
+        print("macOS UI automation: password authentication is not required.")
+    elif ready is False:
+        print("WARNING: macOS UI tests require interactive authentication in this execution context.")
     else:
-        ready = result.returncode == 0 and "DOES NOT REQUIRE user authentication" in result.stdout
-        if ready:
-            print("macOS UI automation: password authentication is not required.")
-        elif result.returncode == 0 and "requires user authentication" in result.stdout:
-            print("WARNING: macOS UI tests require interactive authentication in this execution context.")
-        else:
-            print("WARNING: Could not verify macOS UI automation authentication.")
+        print("WARNING: Could not verify macOS UI automation authentication.")
     if not ready:
         print("Before unattended UI tests, check /usr/bin/automationmodetool in CARLO's graphical session.")
         print("An administrator can opt this Mac in once (device-wide):")
         print("  sudo /usr/bin/automationmodetool enable-automationmode-without-authentication")
     print(f"macOS runtime: {Path(sys.executable).resolve()}")
     print("Manual checks: App Management for this runtime, XCTest Accessibility, and signing-key keychain access.")
-    print("Setup: README.md → macOS permissions for app builds and UI tests.")
-    return ready
+    print("Setup: docs/operations.md → macOS permissions for app builds and UI tests.")
+    return bool(ready)
+
+
+def report_mac_checks() -> bool:
+    checks = mac_checks()
+    labels = {True: "OK", False: "missing", None: "unknown"}
+    for name, ready in checks.items():
+        print(f"{name}: {labels[ready]}")
+    if checks:
+        print(f"macOS runtime: {Path(sys.executable).resolve()}")
+        print("Check Accessibility in the real XCTest runner. Signing key and App Management access are project-specific.")
+    if message := warnings(checks):
+        print(message)
+        return False
+    return True
 
 
 def main() -> None:

@@ -11,13 +11,16 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import AsyncIterator
+from urllib.parse import urlsplit
 
 import fcntl
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from .models import AgentProfilePackage, Event, PiPackage
+from .models import AgentProfile, AgentProfilePackage, AvailableModel, Event, ModelProvider, PiPackage
+from .macos import screen_capture_ready, warnings
 from .model_providers import (
+    COMPLETE_PROFILE,
     CredentialCipher,
     DiscoveredModel,
     fetch_openai_models,
@@ -198,24 +201,57 @@ async def pi_process_lock(path: Path, *, exclusive: bool = True) -> AsyncIterato
         handle.close()
 
 
+async def _unreachable_local_providers(session: AsyncSession) -> list[str]:
+    providers = await session.execute(
+        select(ModelProvider.slug, ModelProvider.base_url)
+        .join(AvailableModel, AvailableModel.model_provider_id == ModelProvider.id)
+        .join(AgentProfile, AgentProfile.available_model_id == AvailableModel.id)
+        .where(AgentProfile.active.is_(True), AgentProfile.name != COMPLETE_PROFILE,
+               ModelProvider.active.is_(True)).distinct()
+    )
+    missing = []
+    for slug, base_url in providers:
+        try:
+            url = urlsplit(base_url)
+            if url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+                continue
+            port = url.port or (443 if url.scheme == "https" else 80)
+            _, writer = await asyncio.wait_for(asyncio.open_connection(url.hostname, port), timeout=2)
+            writer.close()
+            await writer.wait_closed()
+        except (ValueError, OSError):
+            missing.append(slug)
+    return sorted(missing)
+
+
 async def record_startup(
     factory: async_sessionmaker[AsyncSession],
     pi_executable: str,
     *,
     hostname: str | None = None,
     event_type: str = "system.started",
-) -> None:
+    checks: dict[str, bool | None] | None = None,
+    previous: dict | None = None,
+) -> dict | None:
+    """Return the blocking report until the worker can dispatch jobs."""
+    report: dict = {"hostname": hostname or socket.gethostname(), "pi_version": await _version(pi_executable)}
+    if checks:
+        report["mac_checks"] = checks
+        report["screen_capture_ready"] = await asyncio.to_thread(screen_capture_ready)
+        if issues := warnings(checks):
+            report["mac_warning"] = issues
     async with factory() as session:
-        session.add(
-            Event(
-                type=event_type,
-                payload={
-                    "hostname": hostname or socket.gethostname(),
-                    "pi_version": await _version(pi_executable),
-                },
-            )
-        )
+        if event_type == "worker.started":
+            if missing := await _unreachable_local_providers(session):
+                report["offline_providers"] = ", ".join(missing)
+            if report["pi_version"] == "unknown" or report.get("mac_warning") or missing:
+                event_type = "worker.blocked"
+                if report == previous:
+                    return report
+                logger.warning("Worker blocked at startup: %s", report)
+        session.add(Event(type=event_type, payload=report))
         await session.commit()
+    return report if event_type == "worker.blocked" else None
 
 
 async def update_pi_if_due(
@@ -502,7 +538,13 @@ async def _version(executable: str) -> str:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+        try:
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
+        except TimeoutError:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+            raise
         if process.returncode == 0 and stdout.strip():
             return stdout.decode(errors="replace").strip()[:120]
     except (OSError, TimeoutError):

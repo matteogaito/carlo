@@ -36,6 +36,14 @@ export default function (pi, options = {}) {
       return { block: true, reason: `Carlo tool-call budget exceeded (${maxToolCalls})` };
     }
     if (event.toolName === "bash") {
+      // Stop common interactive privilege requests before launching a shell.
+      const command = String(event.input.command ?? "");
+      const request = command.match(/(?:^|[;&|(\n]|\b(?:env|command|exec)\s+)\s*(?:\/usr\/s?bin\/)?(sudo\b|security(?=\s+authorize\b)|DevToolsSecurity\b(?!\s+-status\b)|automationmodetool(?=\s+(?:enable|disable)-)|dseditgroup(?=\s+-o\s+(?:edit|create|delete)\b)|tccutil(?=\s+reset\b))/i);
+      if (request || /\bwith administrator privileges\b/i.test(command)) {
+        process.stderr.write(`CARLO_ADMIN_REQUEST_BLOCKED:${request?.[1] ?? "AppleScript"}\n`);
+        context?.abort();
+        return { block: true, reason: "Ask the operator to review system permissions outside CARLO." };
+      }
       event.input.timeout = Math.min(event.input.timeout ?? 1800, 1800);
       const runner = process.env.CARLO_COMMAND_RUNNER;
       if (runner && event.input.timeout > 0) {

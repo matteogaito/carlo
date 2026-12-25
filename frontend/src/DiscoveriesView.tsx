@@ -108,9 +108,15 @@ export function DiscoveriesView({ api, projects, event, connected, setError, ope
     }
   }, [event?.sequence, selected?.id])
 
+  const [deployTest, setDeployTest] = useState(false)
+  useEffect(() => setDeployTest(false), [selected?.id])
+  const deployChoice = <label className="ci-choice"><input type="checkbox" checked={deployTest} onChange={event => setDeployTest(event.target.checked)} />{t('ci.optInEach')}</label>
+
   async function createTasks(discoveryId: number, proposalIds?: string[]) {
     try {
-      await api.createDiscoveryTasks(discoveryId, proposalIds)
+      if (deployTest) await api.createDiscoveryTasks(discoveryId, proposalIds, true)
+      else await api.createDiscoveryTasks(discoveryId, proposalIds)
+      setDeployTest(false)
     } catch (error) {
       reportError(error)
     } finally {
@@ -135,7 +141,8 @@ export function DiscoveriesView({ api, projects, event, connected, setError, ope
     event.preventDefault()
     const data = new FormData(event.currentTarget)
     try {
-      const discovery = await api.createDiscovery({ project_id: Number(data.get('project_id')), title: String(data.get('title')), message: String(data.get('message')) })
+      const title = String(data.get('title')).trim()
+      const discovery = await api.createDiscovery({ project_id: Number(data.get('project_id')), title: title || undefined, message: String(data.get('message')) })
       setCreating(false)
       selectionVersion.current += 1
       setSelected(discovery)
@@ -249,6 +256,7 @@ export function DiscoveriesView({ api, projects, event, connected, setError, ope
         {!!pendingProposals.length && <section className="discovery-actions" aria-label={t("discovery.ready_task_actions")}>
           <span>{t("discovery.proposed_tasks")}</span>
           <h3>{p('discovery.parents_count', pendingProposals.length)}</h3>
+          {deployChoice}
           {pendingProposals.map((proposal) => <article className="proposal-tree" key={proposal.id}>
             <ProposalTree proposal={proposal} proposals={state?.task_proposals || []} planning={busy} />
             <button disabled={!proposalReady(proposal) || !(proposal.depends_on || []).every((id) => state?.task_proposals?.find((item) => item.id === id)?.created_task_id)} onClick={() => void createTasks(selected.id, [proposal.id])}>{t("app.create_task")}</button>
@@ -282,7 +290,7 @@ export function DiscoveriesView({ api, projects, event, connected, setError, ope
       <Context title={t("discovery.open_questions")} values={state?.unresolved_questions || []} />
       <Context title={t("discovery.files_explored")} values={state?.inspected_resources || []} code />
       <Context title={t("discovery.commands")} values={state?.commands || []} code />
-      {!!state?.task_proposals?.length && <section><h3>{t("discovery.proposed_tasks_2")}</h3>{state.task_proposals.map((proposal) => <article className="proposal" key={proposal.id}>
+      {!!state?.task_proposals?.length && <section><h3>{t("discovery.proposed_tasks_2")}</h3>{!!pendingProposals.length && deployChoice}{state.task_proposals.map((proposal) => <article className="proposal" key={proposal.id}>
         {proposal.created_task_id ? <><strong>{proposal.title}</strong><span className="proposal-state">{tr("discovery.created", { created_task_id: proposal.created_task_id })}</span></> : <>
           <details>
             <summary><strong>{proposal.title}</strong><span className="proposal-state">{proposal.planning_error ? t("discovery.plan_failed") : proposal.validation_error ? t("discovery.needs_a_fix") : proposalReady(proposal) ? t("discovery.plan_ready") : busy ? t("discovery.planning_in_carlo") : t("discovery.plan_pending")}</span></summary>
@@ -299,7 +307,7 @@ export function DiscoveriesView({ api, projects, event, connected, setError, ope
       </footer>
     </aside>}
 
-    {creating && <div className="modal-backdrop"><section className="modal-panel discovery-create" role="dialog" aria-modal="true" aria-labelledby="new-discovery"><header><div><span>{t("discovery.new_conversation")}</span><h2 id="new-discovery">{t("discovery.start_discovery")}</h2></div><button className="close" onClick={() => setCreating(false)}>{t("app.message")}</button></header><form onSubmit={create}><label>{tr("app.project_3", { value: <select name="project_id">{projects.map((project) => <option key={project.id} value={project.id}>{project.key} · {project.name}</option>)}</select> })}</label><label>{tr("app.title", { value: <input name="title" required autoFocus /> })}</label><label>{tr("discovery.first_message", { value: <textarea name="message" rows={7} required /> })}</label><footer><button type="button" onClick={() => setCreating(false)}>{t("app.cancel")}</button><button className="primary" type="submit">{t("discovery.start_discovery")}</button></footer></form></section></div>}
+    {creating && <div className="modal-backdrop"><section className="modal-panel discovery-create" role="dialog" aria-modal="true" aria-labelledby="new-discovery"><header><div><span>{t("discovery.new_conversation")}</span><h2 id="new-discovery">{t("discovery.start_discovery")}</h2></div><button className="close" onClick={() => setCreating(false)}>{t("app.message")}</button></header><form onSubmit={create}><label>{tr("app.project_3", { value: <select name="project_id">{projects.map((project) => <option key={project.id} value={project.id}>{project.key} · {project.name}</option>)}</select> })}</label><label>{tr("discovery.optional_title", { value: <input name="title" maxLength={240} /> })}</label><label>{tr("discovery.first_message", { value: <textarea name="message" rows={7} required autoFocus /> })}</label><footer><button type="button" onClick={() => setCreating(false)}>{t("app.cancel")}</button><button className="primary" type="submit">{t("discovery.start_discovery")}</button></footer></form></section></div>}
   </main>
 }
 

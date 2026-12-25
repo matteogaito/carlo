@@ -14,6 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from .actions import minimal_environment, parse_dotenv, redact
 from .git import ensure_local_exclude
+from .pipeline_runner import PipelineRunner
+from .pipelines import review_failure
+from .model_providers import CredentialCipher
 from .models import ActionRun, ActionStep, Event, Project, Runner
 from .ssh import SshError, SshTransport
 
@@ -141,17 +144,19 @@ class ActionExecutor:
         artifact_root: Path,
         cancel_grace_seconds: float = 10,
         ssh_transport: SshTransport | None = None,
+        cipher: CredentialCipher | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.artifact_root = artifact_root.resolve()
         self.cancel_grace_seconds = cancel_grace_seconds
+        self.cipher = cipher
         self.ssh_transport = ssh_transport
         self._last_output_event: dict[int, float] = {}
         self._reapers: set[asyncio.Task[int]] = set()
 
     async def run(self, run_id: int) -> None:
         run, project = await self._context(run_id)
-        if run.runner_name != "local":
+        if run.runner_name != "local" and "pipeline" not in run.definition:
             await self._run_remote(run, project)
             return
         repository = Path(project.repository_path).resolve()
@@ -175,6 +180,12 @@ class ActionExecutor:
         if run.log_offset == 0:
             await self._append(run, f"[CARLO] action {run.action_key} at {run.commit_sha}\n", ())
 
+        if "pipeline" in run.definition:
+            try:
+                await PipelineRunner(self, run, project, workspace).execute()
+            finally:
+                await self._cleanup(run.id, repository, workspace)
+            return
         secrets = self._secrets(run)
         environment = minimal_environment(secrets)
         final_status = "succeeded"
@@ -530,6 +541,10 @@ rmdir "$run" 2>/dev/null || true
             step.status = "running"
             step.started_at = datetime.now(UTC)
             step.log_start = run.log_offset
+            if "pipeline" in run.definition:
+                session.add(Event(type="action.step_started", payload={
+                    "run_id": run_id, "project_id": run.project_id, "position": step.position,
+                }))
             await session.commit()
 
     async def _finish_step(self, step_id: int, status: str, exit_code: int | None) -> None:
@@ -695,6 +710,8 @@ rmdir "$run" 2>/dev/null || true
             run.status = status
             run.internal_stage = "cleaning"
             run.exit_code = exit_code
+            if status == "failed" and "pipeline" in run.definition:
+                await review_failure(session, run, self.artifact_root)
             run.finished_at = datetime.now(UTC)
             run.process_group = None
             session.add(

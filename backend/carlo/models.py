@@ -98,6 +98,21 @@ class UserSession(TimestampMixin, Base):
     user: Mapped[User] = relationship(lazy="joined")
 
 
+class PipelineResource(TimestampMixin, Base):
+    __tablename__ = "pipeline_resources"
+    __table_args__ = (
+        Index("uq_pipeline_default", "kind", unique=True, postgresql_where=text("is_default")),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    kind: Mapped[str] = mapped_column(String(24))
+    properties: Mapped[dict[str, Any]] = mapped_column(JSONB, default=dict)
+    ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary)
+    nonce: Mapped[bytes | None] = mapped_column(LargeBinary)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
 class Runner(TimestampMixin, Base):
     __tablename__ = "runners"
 

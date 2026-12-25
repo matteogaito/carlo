@@ -391,6 +391,7 @@ async def test_pi_provider_kills_an_idle_process(tmp_path: Path) -> None:
         "#!/usr/bin/env python3\n"
         "import os, pathlib, signal, time\n"
         f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        "print('{\"type\": \"agent.idle_timeout\"}', flush=True)\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "while True: time.sleep(1)\n"
     )
@@ -402,13 +403,21 @@ async def test_pi_provider_kills_an_idle_process(tmp_path: Path) -> None:
         process_stop_grace_seconds=0.1,
     )
 
+    timeouts = []
+
+    async def on_event(event):
+        if event["type"] == "agent.idle_timeout":
+            timeouts.append((event["payload"], provider.status("CAR-idle")))
+            raise OSError("capture unavailable")
+
     with pytest.raises(ProviderError, match="no events for 1s"):
         await provider.run(
             AgentProfile("implementation", None, None, (), ()),
             "Implement",
             str(tmp_path),
-            "CAR-idle",
+            "CAR-idle", on_event=on_event,
         )
+    assert timeouts == [({"session_id": "CAR-idle", "profile": "implementation", "timeout_seconds": 1}, "running")]
 
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid_file.read_text()), 0)

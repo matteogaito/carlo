@@ -28,6 +28,7 @@ export default function (pi) {
     label: "Discovery state",
     description: "Record the complete structured state learned during the current Discovery turn.",
     parameters: Type.Object({
+      suggested_title: Type.Optional(Type.String({ maxLength: 100 })),
       summary: Type.String(),
       findings: Type.Array(Type.String()),
       decisions: Type.Array(Type.String()),

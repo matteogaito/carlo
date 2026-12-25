@@ -145,6 +145,7 @@ class DiscoveryRuntime:
             attachments = metadata.get("attachments") or []
             attachment_folder = Path(discovery.memory_path).resolve().parent / "attachments"
             is_rework = discovery.task_id is not None
+            auto_title_pending = not is_rework and discovery.state.get("auto_title_pending") is True
             workflow_skill = "carlo-rework" if is_rework else "carlo-discovery"
             terminal_tool = "task_fix_proposal" if is_rework else "discovery_state"
             guard_extension = self.rework_guard_extension if is_rework else self.guard_extension
@@ -239,6 +240,13 @@ class DiscoveryRuntime:
             prompt = f"{memory}\n\n# User message\n{message}"
             if not is_rework:
                 prompt = f"{VISUAL_DESIGN_PROMPT.read_text()}\n\n{prompt}"
+            if auto_title_pending:
+                prompt = (
+                    "CARLO naming: if the user's objective is now clear, include a short, descriptive "
+                    "suggested_title in discovery_state, using the user's language. Name the concrete "
+                    "change or investigation in at most 100 characters. Omit it while the purpose is unclear. "
+                    "Save the title via the tool and continue the normal conversation.\n\n" + prompt
+                )
             events = live.session.prompt(prompt)
             async for event in _events_with_idle_timeout(events):
                 if event.type in {"agent.selected", "agent.execution_completed", "agent.execution_failed"}:
@@ -452,6 +460,13 @@ class DiscoveryRuntime:
                         sequence += 1
             session.add(DiscoveryMessage(discovery=discovery, sequence=sequence, role="assistant", content=content or "No response was produced."))
             if normalized is not None:
+                if not is_rework and discovery.state.get("auto_title_pending") is True:
+                    suggested_title = state.get("suggested_title")
+                    title = " ".join(suggested_title.split())[:100].strip() if isinstance(suggested_title, str) else ""
+                    if title:
+                        discovery.title = title
+                    else:
+                        normalized["auto_title_pending"] = True
                 if "model_runtime" in discovery.state:
                     normalized["model_runtime"] = discovery.state["model_runtime"]
                 discovery.state = normalized

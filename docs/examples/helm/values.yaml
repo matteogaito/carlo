@@ -1,0 +1,13 @@
+# Shared across environments
+common:
+  domain: example.org
+  port: 8080
+  env:
+    LOG_FORMAT: json
+    LOG_LEVEL: info
+    TZ: Europe/Rome
+
+publicUrl: 'https://{{ .Values.host }}.{{ .Values.common.domain }}'
+
+# The pipeline supplies the immutable image reference from Zot.
+image: ""

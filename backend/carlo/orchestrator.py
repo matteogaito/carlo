@@ -24,7 +24,10 @@ from .domain import (
     fingerprint,
     transition,
 )
+from .config import DEFAULT_ARTIFACT_ROOT
+from .pipelines import enqueue_approved
 from .git import Checkout, GitError, GitWorkspace, parent_branch_name
+from .macos import InterventionRequired, check_ui_result
 from .models import (
     AgentProfile as AgentProfileRecord,
     Attempt,
@@ -47,7 +50,7 @@ from .provider import AgentProfile, AgentResult, CodingAgentProvider, ContextLim
 from .context_pack import ContextPackBudgetExceeded, ContextPackError, build_context_pack
 from .execution_telemetry import ExecutionTelemetry, ToolBudgetExceeded
 from .model_usage import record_model_usage
-from .agent_activity import record_agent_selection, record_agent_event
+from .agent_activity import TASK_AGENT_EVENTS, record_agent_selection, record_agent_event
 from .provider import PiProvider, ExecutionBudgetExceeded
 from .planning import FeatureTask, ImplementationTask, Planner, PlanningError, PlanningQuestion, PlanningRequest
 from .work_package_escalation import work_package_changes
@@ -155,7 +158,9 @@ class Orchestrator:
         engine: AsyncEngine,
         session_factory: async_sessionmaker[AsyncSession],
         runner: TaskRunner,
+        artifact_root: Path = Path(DEFAULT_ARTIFACT_ROOT),
     ) -> None:
+        self.artifact_root = artifact_root
         self.engine = engine
         self.session_factory = session_factory
         self.runner = runner
@@ -174,6 +179,9 @@ class Orchestrator:
                 self.active_task_id = task_id
                 try:
                     outcome = await self.runner(task_id)
+                except InterventionRequired as error:
+                    await self._finish(task_id, "blocked", reason=str(error), intervention=True)
+                    return task_id
                 except ExecutionBudgetExceeded:
                     await self._finish(task_id, "blocked")
                     return task_id
@@ -229,6 +237,7 @@ class Orchestrator:
                     select(Task)
                     .where(
                         Task.status == TaskStatus.IN_PROGRESS,
+                        Task.stage != TaskStage.BLOCKED,
                         Task.superseded_at.is_(None),
                     )
                     .order_by(Task.created_at, Task.id)
@@ -241,8 +250,6 @@ class Orchestrator:
                     active = candidate
                     break
             if active is not None:
-                if active.stage == TaskStage.BLOCKED:
-                    return None
                 session.add(Event(task=active, type="recovery.resumed", payload={}))
                 await session.commit()
                 return active.id
@@ -329,13 +336,16 @@ class Orchestrator:
         )
         return not blocked_ahead
 
-    async def _finish(self, task_id: str, outcome: str, *, reason: str | None = None) -> None:
+    async def _finish(self, task_id: str, outcome: str, *, reason: str | None = None,
+                      intervention: bool = False) -> None:
         async with self.session_factory() as session:
             task = await session.scalar(select(Task).where(Task.id == task_id).with_for_update())
             if task is None:
                 raise RuntimeError(f"active task {task_id} disappeared")
             if task.status != TaskStatus.IN_PROGRESS:
                 return
+            previous_stage = task.stage
+            target = None
             if outcome == "validated":
                 if task.branch_name is not None or task.worktree_path is not None:
                     checkpoint = task.checkpoint_sha
@@ -391,8 +401,14 @@ class Orchestrator:
                 task.stage = TaskStage.BLOCKED
                 event_type = "execution.failed"
             task.version += 1
-            session.add(Event(task=task, type=event_type, payload={"outcome": outcome, **({"reason": reason} if reason else {})}))
+            payload = {"outcome": outcome, **({"reason": reason} if reason else {})}
+            if intervention:
+                payload.update(intervention=True, resume_validation=previous_stage == TaskStage.VALIDATING,
+                               version=task.version)
+            session.add(Event(task=task, type=event_type, payload=payload))
             await self._sync_parent(session, task)
+            if target is not None and target.status == TaskStatus.DONE:
+                await enqueue_approved(session, target, self.artifact_root)
             await session.commit()
 
     @staticmethod
@@ -869,6 +885,9 @@ class ImplementationPipeline:
                     )
                 else:
                     result = await self.provider.run(*args, on_event=on_event)
+            except InterventionRequired as error:
+                await self._mark_attempt_outcome(task_id, attempt_id, "interrupted", str(error), emit_event=False)
+                raise
             except ExecutionBudgetExceeded as error:
                 await self._mark_attempt_outcome(task_id, attempt_id, "policy_budget_exceeded", str(error))
                 if meter is not None:
@@ -1207,9 +1226,9 @@ class ImplementationPipeline:
 
         async def publish(provider_event: dict[str, Any]) -> None:
             nonlocal last_response_event
-            if provider_event.get("type") in {"agent.execution_completed", "agent.execution_failed"}:
+            if provider_event.get("type") in TASK_AGENT_EVENTS:
                 async with self.session_factory() as session:
-                    await record_agent_event(session, task.id, provider_event)
+                    await record_agent_event(session, task.id, provider_event, artifact_root=self.artifact_root)
                 return
             if provider_event.get("type") == "agent.selected":
                 async with self.session_factory() as session:
@@ -1480,6 +1499,8 @@ class ImplementationPipeline:
                         record.status = "failed"
                         record.diagnosis = str(error)[:2_000]
                     await session.commit()
+                if isinstance(error, InterventionRequired):
+                    raise
                 if not retry_format:
                     return None
                 instruction = original_instruction + "\nYour previous response was rejected by contract validation: " + str(error)[:4_000] + "\nCorrect the metadata and regenerate the entire JSON response. CARLO will not infer edits or repair the plan for you."
@@ -1897,9 +1918,9 @@ class ImplementationPipeline:
 
         async def on_event(event: dict) -> None:
             kind = event.get("type")
-            if kind in {"agent.execution_completed", "agent.execution_failed"}:
+            if kind in TASK_AGENT_EVENTS:
                 async with self.session_factory() as session:
-                    await record_agent_event(session, task_id, event)
+                    await record_agent_event(session, task_id, event, artifact_root=self.artifact_root)
                 return
             if kind == "agent.selected":
                 async with self.session_factory() as session:
@@ -2166,6 +2187,8 @@ class ImplementationPipeline:
                 raise ValidationCleanupError(f"Validation process {process.pid} could not be stopped. "
                                              "The timeout was recorded; stop the remaining process before resuming. "
                                              + "; ".join(cleanup_warnings))
+            if exit_code:
+                check_ui_result(test_results)
             if cleanup_warnings:
                 break
         combined = _validation_feedback(summaries)

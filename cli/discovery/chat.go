@@ -13,9 +13,10 @@ import (
 )
 
 type approval struct {
-	ID     int64             `json:"-"`
-	IDs    []string          `json:"proposal_ids"`
-	Tokens map[string]string `json:"review_tokens"`
+	DeployTest bool              `json:"deploy_test,omitempty"`
+	ID         int64             `json:"-"`
+	IDs        []string          `json:"proposal_ids"`
+	Tokens     map[string]string `json:"review_tokens"`
 }
 
 type chat struct {
@@ -167,11 +168,7 @@ func (c *chat) send(content string) error {
 		if c.target.ID == 0 {
 			return errors.New("usa /open ID o /new PROGETTO prima di scrivere")
 		}
-		title := []rune(content)
-		if len(title) > 100 {
-			title = title[:100]
-		}
-		request := map[string]any{"project_id": c.target.ID, "title": string(title), "message": content}
+		request := map[string]any{"project_id": c.target.ID, "message": content}
 		var next discovery
 		if err := c.api.request(c.ctx, http.MethodPost, "/api/discoveries", request, &next); err != nil {
 			return err
@@ -206,9 +203,6 @@ func (c *chat) showProposals() {
 		}
 		c.say("  %s  %s [%s]\n", p.ID, p.Title, status)
 	}
-	if len(c.current.State.Proposals) > 0 {
-		c.say("Usa /plan ID per leggere il piano o /queue ID per rivederlo e accodarlo.\n")
-	}
 }
 
 func (c *chat) review(ids []string, queue bool) error {
@@ -239,37 +233,15 @@ func (c *chat) review(ids []string, queue bool) error {
 			return fmt.Errorf("il piano di %q non è ancora disponibile", id)
 		}
 		token := c.current.ReviewTokens[p.ID]
-		if queue && (token == "" || p.DraftSource == "" || p.CreatedTask != "" || p.PlanningError != "" || p.ValidationError != "") {
+		if queue && !c.current.ready(p) {
 			return fmt.Errorf("la proposta %q non è pronta per essere accodata", id)
 		}
 		tokens[id] = token
-		c.say("\n%s · %s\n%s\n", p.ID, p.Title, p.Goal)
-		if len(p.DependsOn) > 0 {
-			c.say("Dipendenze: %s\n", strings.Join(p.DependsOn, ", "))
-		}
-		c.say("\n%s\n\n%s\n", p.Draft.Brief, p.Draft.Plan)
-		for _, child := range p.Draft.Metadata.Children {
-			c.say("\n• %s · %s\n", child.Title, child.Objective)
-			for _, acceptance := range child.Acceptance {
-				c.say("  - %s\n", acceptance)
-			}
-		}
-		if delivery := p.Draft.Metadata.Delivery; delivery.Summary != "" {
-			c.say("\nConsegna: %s\n", delivery.Summary)
-			for _, output := range delivery.Outputs {
-				c.say("  - %s\n", output)
-			}
-			for _, artifact := range delivery.Artifacts {
-				c.say("  - %s\n", artifact.Path)
-			}
-		}
-		for _, check := range p.Draft.Metadata.Checks {
-			c.say("Verifica: %s\n", check)
-		}
+		c.say("\n%s\n", planText(p))
 	}
 	if queue {
 		c.pending = &approval{ID: c.current.ID, IDs: ids, Tokens: tokens}
-		c.say("\nCrea e accoda %s sul server? Digita «sì» per confermare.\n", strings.Join(ids, ", "))
+		c.say("\nCrea e accoda %s sul server? Digita «sì» per confermare oppure «sì test» per includere test, build e deploy in TEST per ciascun task.\n", strings.Join(ids, ", "))
 	}
 	return nil
 }
@@ -277,10 +249,18 @@ func (c *chat) review(ids []string, queue bool) error {
 func (c *chat) confirm(answer string) error {
 	pending := c.pending
 	c.pending = nil
-	if !strings.EqualFold(answer, "sì") && !strings.EqualFold(answer, "si") && !strings.EqualFold(answer, "yes") {
+	pending.DeployTest = strings.EqualFold(answer, "sì test") || strings.EqualFold(answer, "si test")
+	if !pending.DeployTest && !strings.EqualFold(answer, "sì") && !strings.EqualFold(answer, "si") && !strings.EqualFold(answer, "yes") {
 		c.say("Conferma annullata.\n")
 		return nil
 	}
+	if err := c.queue(pending); err != nil {
+		return err
+	}
+	return c.refresh()
+}
+
+func (c *chat) queue(pending *approval) error {
 	var tasks []createdTask
 	if err := c.api.request(c.ctx, http.MethodPost, discoveryPath(pending.ID)+"/tasks", pending, &tasks); err != nil {
 		return err
@@ -288,7 +268,7 @@ func (c *chat) confirm(answer string) error {
 	for _, task := range tasks {
 		c.say("Accodato sul server: %s · %s\n", task.ID, task.Title)
 	}
-	return c.refresh()
+	return nil
 }
 
 func (c *chat) handleEvent(e event) error {
@@ -377,7 +357,7 @@ func (c *chat) command(line string) (bool, error) {
 		c.say("Interruzione richiesta al server.\n")
 	case "/help":
 		c.say("/list [all]   Elenca le Discovery salvate\n/open ID      Apri la cronologia e riprendi la chat\n" +
-			"/new [KEY]    Nuova Discovery\n/plan [ID]    Mostra proposte e piani\n/queue ID…    Rivedi, conferma e accoda i task\n" +
+			"/new [KEY]    Nuova Discovery\nTab, Invio    Riapri Piano pronto quando è disponibile\n" +
 			"/stop         Interrompi il turno\n/quit         Esci\n")
 	default:
 		return false, errors.New("comando sconosciuto. Usa /help")

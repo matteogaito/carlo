@@ -150,6 +150,10 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .error-banner-close:hover { opacity: 1; }
 .update-banner { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 9px 14px; color: white; background: var(--ink); font-size: 13px; }
 .update-banner button { border: 1px solid white; border-radius: 7px; padding: 5px 8px; color: white; background: transparent; }
+.mac-checks { margin: 12px 24px 0; padding: 10px 14px; border-left: 3px solid var(--brass); background: var(--paper); font-size: 14px; }
+.mac-checks summary { cursor: pointer; font-weight: 650; }
+.mac-checks li { margin-block: 4px; }
+.intervention { flex-wrap: wrap; background: var(--fault); }
 
 .workspace { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); }
 .workspace.detail-open { grid-template-columns: minmax(0, 1fr) auto; }
@@ -777,3 +781,46 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .download-import label { display: grid; gap: 5px; }
 .download-import input, .download-import select, .download-import textarea { width: 100%; min-width: 0; border: 1px solid var(--line); padding: 8px; border-radius: 6px; background: var(--paper); }
 .download-import-instructions { grid-column: 1 / -1; }
+
+.ci-controls, .ci-choice, .ci-panel label.ci-choice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ci-controls, .ci-choice { padding: 12px 16px; font-size: 13px; }
+.ci-choice input, .ci-panel .ci-choice input { width: auto; accent-color: var(--pine); }
+.ci-controls button, .ci-evidence button { background: white; color: var(--pine); border: 1px solid var(--pine); font-weight: 650; padding: 8px 12px; }
+.ci-controls button:last-child, .ci-evidence button { background: var(--pine); color: white; }
+.ci-evidence, .ci-panel article, .action-row strong { overflow-wrap: anywhere; }
+.ci-panel .runner-form { grid-template-columns: repeat(auto-fit,minmax(min(100%,200px),1fr)); }
+.ci-panel select, .ci-panel input { min-width: 0; padding: 8px; border: 1px solid #86928b; background: white; }
+.ci-panel .runner-form label { min-width: 0; font-family: inherit; font-size: 13px; font-weight: 600; text-transform: none; }
+.ci-panel fieldset, .ci-binding { grid-column: 1 / -1; min-width: 0; }
+.ci-binding { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,190px),1fr)); gap: 12px; }
+.ci-panel [role="alert"], .ci-panel [role="status"] { padding: 0 24px; color: var(--pine); }
+.ci-panel [role="alert"] { color: var(--fault); }
+.ci-panel .runner-list > label { margin: 8px 0; }
+.ci-panel .runner-list article { grid-template-columns: 1fr 1fr auto; }
+.modal-panel button.danger { background: var(--fault); color: white !important; }
+@media (max-width: 700px) {
+  .ci-panel .runner-list article { grid-template-columns: minmax(0, 1fr); }
+  .actions-heading, .runner-actions { flex-wrap: wrap; gap: 8px; }
+  .project-action-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.actions-workspace .modal-backdrop { z-index: 35; }
+.action-detail > header { display: flex; justify-content: space-between; padding: 18px 24px; align-items: start; gap: 12px; overflow-wrap: anywhere; }
+.ci-promote-note { margin: 0; padding: 0 24px 20px; font-size: 14px; }
+.ci-stages { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0; padding: 24px 8px 8px; list-style: none; }
+.ci-stages li { position: relative; display: grid; justify-items: center; gap: 6px; align-content: start; text-align: center; font-size: 13px; font-weight: 650; color: var(--ink); }
+.ci-stages li:not(:last-child)::after { content: ""; height: 2px; position: absolute; top: 13px; left: calc(50% + 17px); width: calc(100% - 34px); background: var(--line); }
+.ci-stages b { display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid #aeb8b2; border-radius: 50%; }
+.ci-stages .succeeded b, .ci-stages .succeeded:not(:last-child)::after { background: var(--pine); color: white; border-color: var(--pine); }
+.ci-stages .failed b { background: var(--fault); color: white; border-color: var(--fault); }
+.ci-stages .running b { background: var(--brass); border-color: var(--brass); }
+.ci-stages small { font-weight: 400; color: #53615a; }
+.ci-controls { justify-content: end; border-bottom: 1px solid var(--line); }
+.ci-controls .ci-last { font: 12px ui-monospace, monospace; margin-right: auto; text-align: left; text-decoration: underline; border: 0; padding-left: 0; overflow-wrap: anywhere; }
+.run-history-list em.failed, .run-history-list em.interrupted { color: var(--fault); }
+.run-history-list span { overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .ci-controls .ci-last { width: 100%; }
+  .actions-workspace .modal-panel dl { grid-template-columns: 1fr; }
+  .actions-page { padding: 20px 12px; }
+  .ci-stages li { font-size: 12px; }
+}

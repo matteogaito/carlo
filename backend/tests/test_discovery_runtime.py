@@ -128,6 +128,7 @@ async def isolate_discovery_worker_queue() -> None:
 
 class Session:
     session_id = "discovery-test"
+    suggested_title = None
 
     async def prompt(self, message):
         assert "Awesome DESIGN.md" in message
@@ -137,6 +138,7 @@ class Session:
         yield ConversationEvent("message_update", {"delta": "Use the ingestion service."})
         yield ConversationEvent("tool_execution_end", {"toolName": "discovery_state", "result": {"details": {
             "summary": "Reuse ingestion.", "findings": ["src/ingest.py"], "decisions": [],
+            "suggested_title": self.suggested_title,
             "unresolved_questions": [], "inspected_resources": ["src/ingest.py"],
             "commands": [], "task_proposals": [],
         }}})
@@ -342,20 +344,26 @@ class StallingProvider:
 
 
 @pytest.mark.asyncio
-async def test_discovery_turn_persists_reply_state_and_memory(tmp_path: Path) -> None:
+@pytest.mark.parametrize("auto_title, suggestion, expected_title, pending", [
+    (False, "Import formats", "Imports", False),
+    (True, "", "Imports", True),
+    (True, "  Import formats\n for photos  ", "Import formats for photos", False),
+])
+async def test_discovery_turn_persists_reply_state_and_memory(tmp_path: Path, auto_title, suggestion, expected_title, pending) -> None:
     engine = create_async_engine("postgresql+psycopg:///carlo_test")
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     key = f"R{uuid4().hex[:6].upper()}"
     async with factory() as session:
-        discovery = Discovery(project=Project(name=key, key=key, repository_path=str(tmp_path)), title="Imports", provider_session_id=f"discovery-{key}", state={}, memory_path=str(tmp_path / "MEMORY.md"))
+        discovery = Discovery(project=Project(name=key, key=key, repository_path=str(tmp_path)), title="Imports", provider_session_id=f"discovery-{key}", state={"auto_title_pending": True} if auto_title else {}, memory_path=str(tmp_path / "MEMORY.md"))
         message = DiscoveryMessage(discovery=discovery, sequence=1, role="user", content="Investigate imports")
         session.add(DiscoveryTurn(discovery=discovery, input_message=message))
         await session.commit()
         discovery_id = discovery.id
 
     provider = Provider()
+    provider.session.suggested_title = suggestion
     runtime = DiscoveryRuntime(factory, provider, Path("/guard.mjs"))
     assert await runtime.run_next() == discovery_id
     assert provider.open_kwargs[0]["sandbox_read_paths"] == (
@@ -368,6 +376,8 @@ async def test_discovery_turn_persists_reply_state_and_memory(tmp_path: Path) ->
         assert discovery.messages[-2].role == "tool"
         assert discovery.messages[-2].metadata_json["tool"] == "read"
         assert discovery.state["summary"] == "Reuse ingestion."
+        assert discovery.title == expected_title
+        assert discovery.state.get("auto_title_pending", False) is pending
         assert Path(discovery.memory_path).read_text().startswith("# Discovery memory")
         events = (await session.scalars(select(Event).where(Event.discovery_id == discovery_id))).all()
         assert "Use the ingestion service." == "".join(event.payload["delta"] for event in events if event.type == "discovery.message.delta")
