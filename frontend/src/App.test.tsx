@@ -331,6 +331,57 @@ it('keeps one event subscription when opening and closing task detail', async ()
 })
 
 describe('CARLO board', () => {
+  it('groups mobile work by urgency and remembers single-stage Kanban without changing desktop', async () => {
+    const media = { matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }
+    vi.stubGlobal('matchMedia', () => media)
+    const stored = new Map<string, string>()
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => stored.get(key) ?? null,
+      setItem: (key: string, value: string) => stored.set(key, value),
+    })
+    const failed = { ...task, id: 'CAR-2', status: 'FAILED' as const }
+    const mobileApi = { ...api, listTasks: async () => [task, failed] }
+    const board = render(<App api={mobileApi} />)
+    await screen.findByRole('button', { name: /CAR-2 Login/ })
+    expect(Array.from(document.querySelectorAll('.phase-group summary'), el => el.textContent)).toEqual(['Failed1', 'In Progress1'])
+    expect(within(screen.getByRole('navigation', { name: 'Main views' })).getAllByRole('button')).toHaveLength(4)
+    await userEvent.click(screen.getByRole('button', { name: 'Kanban' }))
+    expect(screen.queryByRole('button', { name: /CAR-1 Login/ })).toBeNull()
+    const picker = screen.getByRole('group', { name: 'Task stages' })
+    expect(within(picker).getAllByRole('button')).toHaveLength(6)
+    await userEvent.click(within(picker).getByRole('button', { name: /In Progress/ }))
+    const page = screen.getByRole('region', { name: 'In Progress' })
+    fireEvent.touchStart(page, { touches: [{ clientX: 200, clientY: 100 }] })
+    fireEvent.touchEnd(page, { changedTouches: [{ clientX: 60, clientY: 110 }] })
+    expect(screen.getByRole('heading', { name: 'Test' })).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: 'Previous stage' }))
+    expect(screen.getByRole('button', { name: /CAR-1 Login/ })).toBeTruthy()
+    board.unmount()
+    render(<App api={mobileApi} />)
+    expect(await screen.findByRole('heading', { name: 'Failed' })).toBeTruthy()
+    media.matches = false
+    act(() => media.addEventListener.mock.lastCall![1]())
+    expect(document.querySelectorAll('.board .column')).toHaveLength(6)
+    expect(screen.queryByRole('button', { name: 'Kanban' })).toBeNull()
+  })
+
+  it('filters mobile projects, opens creation in the selected project and handles an empty board', async () => {
+    vi.stubGlobal('matchMedia', () => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() }))
+    const project = { id: 1, name: 'Carlo', key: 'CAR', repository_path: '/tmp/carlo', default_branch: 'main', integration_branch: 'main', validation_commands: [] }
+    render(<App api={{ ...api, listProjects: async () => [project, { ...project, id: 2, key: 'OPS', name: 'Ops' }] }} />)
+    const option = await screen.findByRole('option', { name: 'Ops' })
+    const select = screen.getByRole('combobox', { name: 'Projects' })
+    await userEvent.selectOptions(select, option)
+    expect(screen.getByText('No tasks match the current filters.')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: '+ Task' }))
+    const modal = screen.getByRole('dialog')
+    expect((within(modal).getByRole('combobox') as HTMLSelectElement).value).toBe('2')
+    expect(document.activeElement).not.toBe(modal.querySelector('input[name="title"]'))
+    await userEvent.click(within(modal).getByRole('button', { name: 'Cancel' }))
+    await userEvent.selectOptions(select, 'new')
+    expect(screen.getByRole('button', { name: 'Create project' })).toBeTruthy()
+  })
+
   it('shows every failed check before the stop policy and loads bounded logs on demand', async () => {
     window.history.replaceState({}, '', '/?task=CAR-1')
     const stamp = '2026-11-25T18:50:00Z'

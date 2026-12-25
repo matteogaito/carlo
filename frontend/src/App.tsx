@@ -22,16 +22,27 @@ import { SettingsView } from './SettingsView'
 import { profileLabel } from './agentProfiles'
 import { ProjectView } from './ProjectView'
 import { DownloadsView } from './DownloadsView'
+import { Board } from './Board'
 import './styles.css'
 
-const getColumns = (): { status: TaskStatus; label: string; code: string }[] => [
-  { status: 'NOT_READY', label: t("app.not_ready"), code: 'PLAN' },
-  { status: 'READY', label: t("app.ready"), code: 'QUEUE' },
-  { status: 'IN_PROGRESS', label: t("app.in_progress"), code: 'RUN' },
-  { status: 'TEST', label: t("app.test"), code: 'VERIFY' },
-  { status: 'DONE', label: t("app.done"), code: 'CLEAR' },
-  { status: 'FAILED', label: t("app.failed"), code: 'HALT' },
-]
+const mainViews = ['board', 'project', 'discoveries'] as const
+const otherViews = ['actions', 'downloads', 'settings'] as const
+type View = typeof mainViews[number] | typeof otherViews[number]
+const icons = {
+  board: 'M3 4h18v16H3zM9 4v16m6-16v16',
+  project: 'M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2z',
+  discoveries: 'M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0M16 8l-2.5 5.5L8 16l2.5-5.5z',
+  more: 'M5 12h.1m6.9 0h.1m6.9 0h.1',
+  sliders: 'M3 7h3m5 0h10M3 17h10m5 0h3M6 7a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0M13 17a2.5 2.5 0 1 0 5 0 2.5 2.5 0 1 0-5 0',
+}
+
+function Icon({ name }: { name: keyof typeof icons }) {
+  return <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    strokeWidth={name === 'more' ? 4 : 1.9} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={icons[name]} />
+  </svg>
+}
+
 const COLLAPSED_GOAL_LENGTH = 800
 const DAY_MS = 24 * 60 * 60 * 1000
 const BOARD_SETTINGS_KEY = 'carlo.boardSettings'
@@ -86,7 +97,15 @@ export function App({ api = httpApi }: { api?: Api }) {
   selectedRef.current = selected
   const [connected, setConnected] = useState(false)
   const [error, setError] = useState('')
-  const [view, setView] = useState<'board' | 'project' | 'discoveries' | 'actions' | 'downloads' | 'settings'>(() => route.get('view') === 'downloads' ? 'downloads' : 'board')
+  const [view, setView] = useState<View>(() => route.get('view') === 'downloads' ? 'downloads' : 'board')
+  const [media] = useState(() => window.matchMedia?.('(max-width: 900px)'))
+  const [mobile, setMobile] = useState(media?.matches ?? false)
+  const more = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const changed = () => setMobile(media.matches)
+    media?.addEventListener('change', changed)
+    return () => media?.removeEventListener('change', changed)
+  }, [media])
   const [openDiscoveryId, setOpenDiscoveryId] = useState<number | null>(null)
   const [boardLevel, setBoardLevel] = useState<'execution' | 'goals'>('execution')
   const [boardSettings, setBoardSettings] = useState(readBoardSettings)
@@ -222,8 +241,6 @@ export function App({ api = httpApi }: { api?: Api }) {
       && Date.parse(task.completed_at ?? task.updated_at) < doneCutoff)
   ), [boardLevel, boardSettings.hideOldDone, doneCutoff, visibleTasks])
   const hasAggregates = visibleTasks.some((task) => task.subtask_count)
-  const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null)
-  const reorderableColumns: TaskStatus[] = ['NOT_READY', 'READY']
 
   useEffect(() => {
     if (view !== 'board' || !boardSettings.hideOldDone) return
@@ -335,19 +352,40 @@ export function App({ api = httpApi }: { api?: Api }) {
     }
   }
 
+  function viewButton(page: View, icon?: keyof typeof icons) {
+    return <button key={page} className={view === page ? 'active' : ''} aria-current={view === page ? 'page' : undefined}
+      onClick={() => { more.current?.close(); setView(page); setSelected(null) }}>
+      {icon && <Icon name={icon} />}
+      {t(page === 'downloads' ? 'downloads.title' : 'app.' + page)}
+    </button>
+  }
+
+  const levelToggle = hasAggregates && <button className="board-level-toggle" onClick={() => setBoardLevel(boardLevel === 'execution' ? 'goals' : 'execution')}>
+    {boardLevel === 'execution' ? t("app.execution_tasks_goals") : t("app.goals_execution_tasks")}
+  </button>
+
   return (
     <div className={view === 'discoveries' ? 'shell discovery-mode' : 'shell'}>
       <header className="masthead">
         <div className="wordmark"><span>{t("app.carlo")}</span><sup>{t("app.v3")}</sup></div>
         <p>{t("app.slow_but_relentless")}</p>
         <nav className="view-tabs" aria-label={t("app.main_views")}>
-          <button className={view === 'board' ? 'active' : ''} onClick={() => { setView('board'); setSelected(null) }}>{t("app.board")}</button>
-          <button className={view === 'project' ? 'active' : ''} onClick={() => { setView('project'); setSelected(null) }}>{t("app.project")}</button>
-          <button className={view === 'discoveries' ? 'active' : ''} onClick={() => { setView('discoveries'); setSelected(null) }}>{t("app.discoveries")}</button>
-          <button className={view === 'actions' ? 'active' : ''} onClick={() => { setView('actions'); setSelected(null) }}>{t("app.actions")}</button>
-          <button className={view === 'downloads' ? 'active' : ''} onClick={() => { setView('downloads'); setSelected(null) }}>{t('downloads.title')}</button>
-          <button className={view === 'settings' ? 'active' : ''} onClick={() => { setView('settings'); setSelected(null) }}>{t("app.settings")}</button>
+          {mainViews.map(page => viewButton(page, mobile ? page : undefined))}
+          {mobile ? <button className={otherViews.some(page => page === view) ? 'active' : ''}
+            aria-haspopup="dialog" onClick={() => more.current?.showModal()}>
+            <Icon name="more" />{t('app.more')}
+          </button> : otherViews.map(page => viewButton(page))}
         </nav>
+        {mobile && <dialog ref={more} className="more-views" aria-label={t('app.more')}
+          onClick={event => { if (event.target === event.currentTarget) more.current?.close() }}>
+          <div>
+            <header><strong>{t('app.more')}</strong>
+              <button className="close" aria-label={t('app.chiudi')} onClick={() => more.current?.close()}>{t('app.message')}</button>
+            </header>
+            {otherViews.map(page => viewButton(page))}
+            <button onClick={() => { more.current?.close(); void signOut() }}>{t('app.sign_out')} · {user.username}</button>
+          </div>
+        </dialog>}
         <div className="runtime-state">
           <span className={active ? 'pulse active' : 'pulse'} aria-hidden="true" />
           <span className="executor-state" title={active ? t("app.running", { id: active.id }) : t("app.executor_idle")}>{active ? t("app.running", { id: active.id }) : t("app.executor_idle")}</span>
@@ -367,12 +405,11 @@ export function App({ api = httpApi }: { api?: Api }) {
         </div>
       </header>
 
-      {view === 'board' && <CreateStrip api={api} projects={projects} refresh={refresh} setError={setError} onTaskCreated={beginPlanning}>
-        <nav className="project-filter" aria-label={t("app.projects")}>
+      {view === 'board' && <CreateStrip api={api} projects={projects} refresh={refresh} setError={setError} onTaskCreated={beginPlanning}
+        mobile={mobile} selectedProjectId={selectedProjectId} selectProject={setSelectedProjectId}>
+        {!mobile && <nav className="project-filter" aria-label={t("app.projects")}>
           <button className={selectedProjectId === null ? 'active' : ''} aria-pressed={selectedProjectId === null} onClick={() => setSelectedProjectId(null)}>{t("app.all")}</button>
-          {hasAggregates && <button className="board-level-toggle" onClick={() => setBoardLevel(boardLevel === 'execution' ? 'goals' : 'execution')}>
-            {boardLevel === 'execution' ? t("app.execution_tasks_goals") : t("app.goals_execution_tasks")}
-          </button>}
+          {levelToggle}
           {projects.map((project) => <button
             key={project.id}
             className={selectedProjectId === project.id ? 'active' : ''}
@@ -380,9 +417,9 @@ export function App({ api = httpApi }: { api?: Api }) {
             style={{ backgroundColor: PROJECT_COLORS[(project.id - 1) % PROJECT_COLORS.length] }}
             onClick={() => setSelectedProjectId(project.id)}
           >{project.key} · {project.name}</button>)}
-        </nav>
+        </nav>}
         <details className="board-settings">
-          <summary>{t('app.board_settings')}</summary>
+          <summary aria-label={t('app.board_settings')}>{mobile ? <Icon name="sliders" /> : t('app.board_settings')}</summary>
           <form onSubmit={saveBoardSettings}>
             <label><input name="hideOldDone" type="checkbox" defaultChecked={boardSettings.hideOldDone} />{t('app.hide_old_done')}</label>
             <label>{t('app.done_age_days')}<input name="doneDays" type="number" min="1" max={Number.MAX_SAFE_INTEGER} step="1" required defaultValue={boardSettings.doneDays} /></label>
@@ -411,49 +448,12 @@ export function App({ api = httpApi }: { api?: Api }) {
 
       <ErrorBoundary key={view}>
       {view === 'board' ? <main className={selected ? 'workspace detail-open' : 'workspace'}>
-        <section className="board" aria-label={t("app.task_board")}>
-          {getColumns().map((column) => {
-            const cards = boardTasks.filter((task) => task.status === column.status)
-            return (
-              <section className="column" key={column.status} aria-labelledby={`column-${column.status}`}>
-                <header className="column-header">
-                  <span>{column.code}</span>
-                  <h2 id={`column-${column.status}`}>{column.label}</h2>
-                  <b>{cards.length}</b>
-                </header>
-                <div className="card-stack">
-                  {cards.map((task) => {
-                    const reorderable = reorderableColumns.includes(column.status)
-                    return (
-                    <button
-                      className={`${task.status === 'IN_PROGRESS' ? 'task-card running' : 'task-card'}${reorderable && draggedTaskId === task.id ? ' dragging' : ''}`}
-                      key={task.id}
-                      onClick={() => void openTask(task.id)}
-                      aria-label={t("app.message_2", { id: task.id, title: task.title, value: task.parent_title ? ` ${task.parent_title}` : '' })}
-                      draggable={reorderable}
-                      onDragStart={reorderable ? () => setDraggedTaskId(task.id) : undefined}
-                      onDragEnd={reorderable ? () => setDraggedTaskId(null) : undefined}
-                      onDragOver={reorderable ? (event) => event.preventDefault() : undefined}
-                      onDrop={reorderable ? (event) => {
-                        event.preventDefault()
-                        if (draggedTaskId && draggedTaskId !== task.id) void reorderColumn(column.status, draggedTaskId, task.id)
-                        setDraggedTaskId(null)
-                      } : undefined}
-                    >
-                      <span className="task-id">{task.id}</span>
-                      <strong>{task.title}</strong>
-                      <span className="stage">{stateLabel(task.stage)}</span>
-                      {task.checkpoint_sha && <code>{task.checkpoint_sha.slice(0, 7)}</code>}
-                      {task.parent_title && <span className="task-parent">{task.parent_title}</span>}
-                    </button>
-                    )
-                  })}
-                  {!cards.length && <p className="empty">{t("app.no_tasks_at_this_stage")}</p>}
-                </div>
-              </section>
-            )
-          })}
-        </section>
+        <Board key={`${selectedProjectId}-${boardLevel}`} tasks={boardTasks} projects={projects} mobile={mobile}
+          openTask={openTask} reorderColumn={reorderColumn} levelToggle={levelToggle}>
+          <Icon name="board" />
+          <p role="status">{t(projects.length ? 'app.empty_board' : 'app.first_project')}</p>
+          {selectedProjectId !== null && <button onClick={() => setSelectedProjectId(null)}>{t('downloads.all_projects')}</button>}
+        </Board>
 
         {selected && (
           <TaskDetail
@@ -532,7 +532,10 @@ function LoginForm({ api, authenticated }: {
   )
 }
 
-function CreateStrip({ api, projects, refresh, setError, onTaskCreated, children }: {
+function CreateStrip({ api, projects, refresh, setError, onTaskCreated, mobile, selectedProjectId, selectProject, children }: {
+  mobile: boolean
+  selectedProjectId: number | null
+  selectProject: (id: number | null) => void
   api: Api
   projects: Project[]
   refresh: () => Promise<void>
@@ -596,9 +599,19 @@ function CreateStrip({ api, projects, refresh, setError, onTaskCreated, children
 
   return (
     <section className="create-strip" aria-label={t("app.create")}>
+      {mobile && projects.length > 0 && <select className="project-picker" aria-label={t('app.projects')} value={selectedProjectId ?? ''}
+        onChange={event => {
+          const value = event.target.value
+          if (value === 'new') setProjectOpen(true)
+          else selectProject(value ? Number(value) : null)
+        }}>
+        <option value="">{t('downloads.all_projects')}</option>
+        {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+        <option value="new">{t('app.project_2')}</option>
+      </select>}
       <div className="create-actions">
-        <button onClick={() => setProjectOpen(!projectOpen)} aria-expanded={projectOpen}>{t("app.project_2")}</button>
-        <button onClick={() => setTaskOpen(!taskOpen)} disabled={!projects.length}>{t("app.task")}</button>
+        {(!mobile || !projects.length) && <button onClick={() => setProjectOpen(!projectOpen)} aria-expanded={projectOpen}>{t("app.project_2")}</button>}
+        {(!mobile || projects.length > 0) && <button onClick={() => setTaskOpen(!taskOpen)} disabled={!projects.length}>{t("app.task")}</button>}
       </div>
       {children}
       {projectOpen && (
@@ -606,6 +619,7 @@ function CreateStrip({ api, projects, refresh, setError, onTaskCreated, children
           <label>{tr("app.name", { value: <input name="name" required /> })}</label>
           <label>{tr("app.key", { value: <input name="key" required maxLength={12} /> })}</label>
           <label>{tr("app.repository_path", { value: <input name="repository_path" required /> })}</label>
+          {mobile && <button type="button" onClick={() => setProjectOpen(false)}>{t('app.cancel')}</button>}
           <button type="submit">{t("app.create_project")}</button>
         </form>
       )}
@@ -618,10 +632,10 @@ function CreateStrip({ api, projects, refresh, setError, onTaskCreated, children
             </header>
             <form className="task-create-form" onSubmit={submitTask}>
               <div className="task-create-fields">
-                <label>{tr("app.project_3", { value: <select name="project_id">{projects.map((project) => (
+                <label>{tr("app.project_3", { value: <select name="project_id" defaultValue={mobile ? selectedProjectId ?? undefined : undefined}>{projects.map((project) => (
                   <option value={project.id} key={project.id}>{project.key} · {project.name}</option>
                 ))}</select> })}</label>
-                <label>{tr("app.title", { value: <input name="title" required autoFocus /> })}</label>
+                <label>{tr("app.title", { value: <input name="title" required autoFocus={!mobile} /> })}</label>
               </div>
               <fieldset className="prompt-source">
                 <legend>{t("app.megaprompt_source")}</legend>

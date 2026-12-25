@@ -203,8 +203,12 @@ to Vite. The version opens a history of releases and builds from `../CHANGELOG.m
 ## Compact home navigation
 
 Desktop navigation shares the masthead with the logo and runtime/account controls.
-Creation buttons share one row with horizontally scrollable project filters; the
-project form expands below it. Mobile keeps navigation at the bottom.
+On desktop, creation buttons share one row with horizontally scrollable project
+filters. At 900px and below, the project picker includes project creation and
+the bottom bar groups secondary destinations under More. The mobile board
+defaults to collapsible stages and remembers the list or single-stage Kanban
+choice in localStorage under `carlo.mobileBoard`. Desktop keeps six columns.
 
 - Composition: `src/App.tsx::App`, `src/App.tsx::CreateStrip`
+- Stage navigation, task cards and drag interactions: `src/Board.tsx::Board`
 - Spacing and responsive layout: `src/styles.css::.masthead`, `.create-strip`, `.project-filter`
