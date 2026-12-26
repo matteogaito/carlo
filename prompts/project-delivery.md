@@ -31,6 +31,22 @@ checks performed, and material limitations. Do not claim a stale artifact or a
 passing unit test is a successful delivery. Packaging does not authorize upload,
 publication, deployment, credential changes, or changes to machine permissions.
 
+## Progress during long commands
+
+When planning or running long tests, builds or checks, stream concise, safe
+progress to Pi. CARLO measures inactivity from Pi events. Output sent only to
+a file or through a final `tail` stays invisible until the command ends.
+Prefer the runner's unbuffered progress mode (for pytest, `python -u -m pytest -v`).
+Keep the project's interpreter, test selection, reports and time limits.
+If a log is needed, use `set -o pipefail` and `2>&1 | tee "$log"` with an ignored
+project-local path. Preserve the command's exit status and keep secrets out of
+both streams.
+
+If a single step can stay silent for minutes, check for real milestones every
+30–60 seconds and print a short update only when something changes, such as a
+completed test, a new build phase or an increased processed count. Never print
+timer-only messages to keep a stalled command alive.
+
 ## Local integration checks
 
 Use the selected development and deployment standards for their respective

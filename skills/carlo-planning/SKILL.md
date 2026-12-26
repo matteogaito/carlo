@@ -187,7 +187,8 @@ acceptance criteria. Add:
 - `interfaces`: exact signatures, types, and behavioral contracts to preserve;
 - `changes`: a concrete instruction keyed by each `edit` or `create` path;
 - `constraints`: prohibited changes, dependencies, or out-of-scope files;
-- `verification`: exact quiet commands that print failures and a success criterion;
+- `verification`: exact commands that show failures and stream concise progress
+  for long checks, plus a success criterion;
 - `done_when`: checks an implementation agent can verify;
 - `budget.max_tool_calls`: estimate the expected implementation effort; it is
   a planning signal, not an execution kill limit. Use 15–20 for a small local
