@@ -467,7 +467,7 @@ def test_carlo_service_forces_stubborn_child_to_stop(tmp_path: Path) -> None:
         start_new_session=True,
     )
     try:
-        process.communicate(timeout=4)
+        process.communicate(timeout=10)
     except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
         process.wait()

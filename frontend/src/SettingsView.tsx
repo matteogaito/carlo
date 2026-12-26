@@ -1,5 +1,5 @@
-import { t, tr, useLocale, getLocale, LanguageSelector } from './i18n'
-import { FormEvent, useCallback, useEffect, useState } from 'react'
+import { t, tr, number, useLocale, getLocale, LanguageSelector } from './i18n'
+import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { profileLabel } from './agentProfiles'
 import { StandardFields, readStandards } from './StandardFields'
 
@@ -12,6 +12,7 @@ import type {
   Event,
   ModelProvider,
   PiSettings,
+  ProviderBalance,
   SubscriptionLogin,
 } from './api'
 
@@ -285,6 +286,8 @@ function ResourceChoices({ legend, name, values, selected, disabled = [], labelP
 
 const MODELS_PER_PAGE = 5
 
+type BalanceState = { state: 'loading' } | { state: 'error' } | { state: 'ready'; result: ProviderBalance }
+
 function ProviderCard({ provider, catalog, api, action }: {
   provider: ModelProvider
   catalog: AvailableModel[]
@@ -293,7 +296,22 @@ function ProviderCard({ provider, catalog, api, action }: {
 }) {
   const [query, setQuery] = useState('')
   const [page, setPage] = useState(0)
+  const [balance, setBalance] = useState<BalanceState>({ state: 'loading' })
+  const balanceRequest = useRef(0)
   const displayName = provider.kind === 'pi-subscription' ? t('settings.chatgpt_subscription') : provider.name
+
+  // Ignore stale responses so a slow older request never replaces a newer one.
+  // The Promise chain also turns a missing/throwing API method into a local error.
+  const loadBalance = useCallback(() => {
+    const requestId = ++balanceRequest.current
+    setBalance({ state: 'loading' })
+    void Promise.resolve().then(() => api.getModelProviderBalance(provider.id)).then(
+      (result) => { if (balanceRequest.current === requestId) setBalance({ state: 'ready', result }) },
+      () => { if (balanceRequest.current === requestId) setBalance({ state: 'error' }) },
+    )
+  }, [api, provider.id])
+
+  useEffect(() => { loadBalance() }, [loadBalance])
   const filtered = catalog.filter((model) => `${model.display_name || ''} ${model.external_id}`.toLowerCase().includes(query.trim().toLowerCase()))
   const pages = Math.max(1, Math.ceil(filtered.length / MODELS_PER_PAGE))
   const current = Math.min(page, pages - 1)
@@ -301,9 +319,9 @@ function ProviderCard({ provider, catalog, api, action }: {
   return <article className="provider-card">
     <header>
       <div><i className={provider.last_refresh_status.toLowerCase()} /><span>{provider.slug}</span><h3>{displayName}</h3></div>
-      <button aria-label={t("settings.refresh_2", { name: displayName })} onClick={() => void action(() => api.refreshModelProvider(provider.id))}>{t("settings.refresh")}</button>
+      <button aria-label={t("settings.refresh_2", { name: displayName })} onClick={() => { loadBalance(); void action(() => api.refreshModelProvider(provider.id)) }}>{t("settings.refresh")}</button>
     </header>
-    <dl><dt>{t("settings.endpoint")}</dt><dd>{provider.base_url}</dd><dt>{t("settings.credential")}</dt><dd>{provider.credential_hint || t("settings.not_required")}</dd><dt>{t("settings.catalog")}</dt><dd>{tr("settings.models_2", { count: catalog.length, last_refresh_status: provider.last_refresh_status })}</dd></dl>
+    <dl><dt>{t("settings.endpoint")}</dt><dd>{provider.base_url}</dd><dt>{t("settings.credential")}</dt><dd>{provider.credential_hint || t("settings.not_required")}</dd><dt>{t("settings.catalog")}</dt><dd>{tr("settings.models_2", { count: catalog.length, last_refresh_status: provider.last_refresh_status })}</dd><dt>{t("settings.balance")}</dt><dd><span role="status" aria-label={t("settings.balance_for", { name: displayName })}><BalanceValue balance={balance} name={displayName} retry={loadBalance} /></span></dd></dl>
     {provider.last_refresh_error && <p className="provider-error">{t(provider.last_refresh_error)}</p>}
     <label className="model-filter"><span aria-hidden="true">⌕</span><input aria-label={t("settings.filter_models", { name: provider.name })} placeholder={t("settings.filter_models_2")} value={query} onChange={(event) => { setQuery(event.target.value); setPage(0) }} /></label>
     <div className="model-ledger">
@@ -323,6 +341,23 @@ function ProviderCard({ provider, catalog, api, action }: {
       </>}
     </footer>
   </article>
+}
+
+function BalanceValue({ balance, name, retry }: { balance: BalanceState; name: string; retry: () => void }) {
+  if (balance.state === 'loading') return <>{t("settings.balance_loading")}</>
+  if (balance.state === 'error') return <BalanceError name={name} retry={retry} />
+  const result = balance.result
+  if (result.status === 'subscription') return <>{t("app.included_in_subscription")}</>
+  if (result.status === 'unsupported') return <>{t("settings.balance_unavailable")}</>
+  // Defensive: an available payload without a usable USD amount is shown as a generic error.
+  if (result.status !== 'available' || result.currency !== 'USD' || result.remaining == null || result.remaining.trim() === '' || !Number.isFinite(Number(result.remaining))) {
+    return <BalanceError name={name} retry={retry} />
+  }
+  return <>{number(Number(result.remaining), { style: 'currency', currency: 'USD' })}</>
+}
+
+function BalanceError({ name, retry }: { name: string; retry: () => void }) {
+  return <>{t("settings.balance_error")} <button aria-label={t("settings.balance_retry", { name: name })} onClick={retry}>{t("settings.retry")}</button></>
 }
 
 function ModelRow({ model, api, action }: {

@@ -460,6 +460,16 @@ export interface ModelProvider {
   active: boolean
 }
 
+export interface ProviderBalance {
+  status: 'available' | 'subscription' | 'unsupported' | 'error'
+  currency: string | null
+  total_credits: string | null
+  total_usage: string | null
+  remaining: string | null
+  checked_at: string
+  error_code: string | null
+}
+
 export interface SubscriptionLogin {
   id: string
   status: 'starting' | 'waiting' | 'connected' | 'failed' | 'cancelled'
@@ -644,6 +654,7 @@ export interface Api {
   updateModelProvider(id: number, input: Partial<ModelProvider> & { api_key?: string }): Promise<ModelProvider>
   deleteModelProvider(id: number): Promise<void>
   refreshModelProvider(id: number): Promise<void>
+  getModelProviderBalance(id: number): Promise<ProviderBalance>
   listModels(): Promise<AvailableModel[]>
   updateModel(id: number, input: { context_window_override?: number | null; max_tokens_override?: number | null }): Promise<AvailableModel>
   getPiSettings(): Promise<PiSettings>
@@ -787,6 +798,7 @@ export const httpApi: Api = {
   }),
   deleteModelProvider: (id) => request(`/api/settings/model-providers/${id}`, { method: 'DELETE' }),
   refreshModelProvider: (id) => request(`/api/settings/model-providers/${id}/refresh`, { method: 'POST' }),
+  getModelProviderBalance: (id) => request(`/api/settings/model-providers/${id}/balance`),
   listModels: () => request('/api/settings/models'),
   updateModel: (id, input) => request(`/api/settings/models/${id}`, {
     method: 'PATCH', body: JSON.stringify(input),

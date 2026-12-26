@@ -309,3 +309,57 @@ App Management, runner Accessibility and keychain grants remain process-specific
 - Status and report: `carlo/production.py::report_mac_checks`
 - Deploy integration: `carlo/production.py::main`, `scripts/carlo-service.sh::check`
 - Operator commands: `Makefile::mac-check`, `docs/operations.md::macOS permissions for app builds and UI tests`
+
+## Provider balance adapter
+
+`carlo.provider_balance` is a standalone module with no database, routing, catalog,
+logging or credential-decryption dependency: the caller decrypts the credential via
+`CredentialCipher` before calling. Classification uses only `kind` and `base_url`
+(name and slug never participate): `pi-subscription` returns `subscription` and
+unknown providers `unsupported` without any network call. Only `openai-compatible`
+over HTTPS with exact hostname `openrouter.ai`, no userinfo, port absent or 443 and
+base path `/api/v1` triggers a live read. Malformed URLs are total: a non-numeric
+port raises `ValueError` on `urlsplit(...).port` access and is caught, returning
+`unsupported` without invoking the transport. A missing credential yields
+`credential_missing` without invoking the transport.
+
+The live path performs a single GET to the fixed `https://openrouter.ai/api/v1/credits`
+with a bearer header. The default transport uses `http.client` in a worker thread,
+sets an explicit timeout, reads at most `max_bytes + 1` bytes and never follows
+redirects; 3xx responses are rejected as `redirect_blocked`. Amounts are parsed with
+`Decimal` (no `float`), must be finite numeric fields within a digit limit, and are
+additionally bounded by explicit magnitude limits (`MAX_INTEGER_DIGITS`,
+`MAX_FRACTION_DIGITS`) checked before subtraction and formatting, so huge exponents
+map to `invalid_response` instead of allocating unbounded strings.
+`remaining = total_credits - total_usage` is computed by `_exact_subtract`, which
+rescales both operands to a common scale with plain integer arithmetic: exact even
+when the operands have very different exponents or magnitudes (e.g.
+`1e20 - 0.01 = 99999999999999999999.99`), with no context precision or rounding.
+All failures map to stable sanitized codes (`credential_missing`,
+`credential_unavailable`, `timeout`, `network_error`, `redirect_blocked`,
+`http_error`, `response_too_large`, `invalid_response`) that never include
+exception text, tokens or response bodies.
+
+The admin route `GET /api/settings/model-providers/{provider_id}/balance`
+(`carlo/api.py::model_provider_balance`) exposes the adapter under the existing
+`require_admin` dependency. A missing provider is 404; an unauthenticated caller
+is 401 and a non-admin is 403, and no credential is decrypted and no transport
+call happens before authorization succeeds. The credential is decrypted only
+when `is_openrouter_provider(kind, base_url)` recognizes the provider, using
+`model_providers._provider_api_key`; a decryption failure becomes the sanitized
+`credential_unavailable` error result instead of a 500. Subscription, unknown
+and hostile-URL providers are passed with `credential=None` and never decrypt
+or call the network. Every 200 response (available, subscription, unsupported
+or error) carries `Cache-Control: no-store` and returns only the normalized
+fields `status`, `currency`, `total_credits`, `total_usage`, `remaining`,
+`checked_at` and `error_code`; the balance is never added to the provider
+listing, the catalog refresh payload, events or logs, and nothing is persisted.
+
+- Normalized result and adapter entry point: `carlo/provider_balance.py::BalanceResult`, `read_provider_balance`
+- Public classification and sanitized error constructor: `carlo/provider_balance.py::is_openrouter_provider`, `error_result`, `ERROR_CODES`
+- Injectable transport and default HTTPS-only implementation: `carlo/provider_balance.py::BalanceTransport`, `DefaultBalanceTransport`
+- Provider classification: `carlo/provider_balance.py::_is_openrouter`
+- Exact decimal subtraction and magnitude bounds: `carlo/provider_balance.py::_exact_subtract`, `_parse_amount`, `MAX_INTEGER_DIGITS`, `MAX_FRACTION_DIGITS`
+- Admin balance route with conditional decryption and no-store: `carlo/api.py::model_provider_balance`
+- Offline unit checks with a fake transport: `tests/test_provider_balance.py`
+- Admin API checks (auth 401/403/404, fake transport, secret-free responses): `tests/test_model_provider_api.py`

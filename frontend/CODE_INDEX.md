@@ -59,6 +59,27 @@ being estimated from API token prices or counted as unknown cost.
 - Subscription cost display: `src/App.tsx::ModelCosts`
 - Remote-browser and cancellation tests: `src/SettingsView.test.tsx`
 
+## Provider balance in Settings
+
+Each provider card shows a balance row loaded on mount and reloaded together
+with the catalog when the card refresh button is pressed. The contract is
+`ProviderBalance` from `GET /api/settings/model-providers/{id}/balance`: an
+available result formats `remaining` as USD with the active locale's
+`Intl.NumberFormat`, subscription shows the included-in-subscription label,
+unsupported shows a generic unavailable message, and any error or rejected
+request shows a generic message with a local retry that reloads only the
+balance. Balance failures stay inside the card: they never set the global
+settings error, never hide providers/catalog/controls, and never expose
+`error_code`, tokens or technical details. Stale responses are ignored via a
+request counter, and an available payload without a usable USD amount falls
+back to the generic error. Tests run in jsdom with mocked `Api`; no live
+OpenRouter calls and no browser screenshots.
+
+- Balance contract and call: `src/api.ts::ProviderBalance`, `httpApi.getModelProviderBalance`
+- Card row, local states and retry: `src/SettingsView.tsx::ProviderCard`, `BalanceValue`, `BalanceError`
+- Localized strings: `src/locales/en.json`, `src/locales/it.json` (`settings.balance*`, `settings.retry`)
+- State coverage tests: `src/SettingsView.test.tsx`
+
 ## Discovery scrolling, streaming and cancellation
 
 Discovery fills the remaining viewport beneath navigation and banners. List,
@@ -190,6 +211,12 @@ loads its test cases, failure details, screenshot gallery and validation log.
 - Page and entry link: `src/App.tsx::TestReportPage`, `TaskDetail`
 - Date groups and run reports: `src/App.tsx::TaskTestReports`, `TestRun`
 - Report API: `src/api.ts::getValidationReport`
+
+Frontend tests run through Vitest in jsdom. When `CARLO_TEST_REPORT_DIR` is
+set, `vite.config.mjs` adds the built-in `junit` reporter and writes
+`<dir>/vitest.xml`, readable by `carlo.test_reports.read_report`; without the
+variable `npm test` behaves as before and writes no report file. No report is
+ever written into the repository.
 
 ## Build footer
 

@@ -60,11 +60,13 @@ from .model_providers import (
     implementation_planning_target,
     model_runtime_evidence,
     refresh_model_provider,
+    _provider_api_key,
     resolve_agent_profile,
     resolve_runtime_policy,
     validate_runtime_policy,
 )
 from .domain import InvalidTransition, TaskStage, TaskStatus, transition
+from .provider_balance import error_result, is_openrouter_provider, read_provider_balance
 from .git import parent_branch_name
 from .project_files import list_files as list_project_files, read_file as read_project_file
 from .downloads import DISCOVERY_BUILD_NAMES, DeliveryError, archive_delivery, archived_file, discovery_binary, download_entries
@@ -1920,6 +1922,38 @@ def create_app(
             "provider_id": result.provider_id,
             "seen": result.seen,
             "unavailable": result.unavailable,
+        }
+
+    @api.get("/settings/model-providers/{provider_id}/balance")
+    async def model_provider_balance(
+        provider_id: int,
+        response: Response,
+        session: AsyncSession = Depends(get_session),
+    ) -> dict[str, Any]:
+        provider = await session.get(ModelProvider, provider_id)
+        if provider is None:
+            raise HTTPException(404, "model provider not found")
+        # Every response below is 200; the balance is never cacheable.
+        response.headers["Cache-Control"] = "no-store"
+        credential: str | None = None
+        result = None
+        # Decrypt only for a recognized OpenRouter provider; subscription and
+        # unsupported providers must never see their credential material.
+        if is_openrouter_provider(provider.kind, provider.base_url):
+            try:
+                credential = _provider_api_key(provider, credential_cipher)
+            except ModelProviderError:
+                result = error_result("credential_unavailable")
+        if result is None:
+            result = await read_provider_balance(provider.kind, provider.base_url, credential)
+        return {
+            "status": result.status,
+            "currency": result.currency,
+            "total_credits": result.total_credits,
+            "total_usage": result.total_usage,
+            "remaining": result.remaining,
+            "checked_at": result.checked_at,
+            "error_code": result.error_code,
         }
 
     @api.delete(

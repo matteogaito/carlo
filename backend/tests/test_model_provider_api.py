@@ -1,4 +1,6 @@
 import base64
+import logging
+import os
 from collections.abc import AsyncIterator
 
 import pytest
@@ -8,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from carlo.admin import bootstrap_admin
 from carlo.api import create_app
+from carlo.auth import hash_password
 from carlo.config import Settings
 from carlo.model_providers import CredentialCipher
 from carlo.models import (
@@ -21,8 +24,10 @@ from carlo.models import (
     PiPackage,
     Project,
     Task,
+    User,
 )
 from carlo.pi_packages import InstalledPiPackage
+from carlo.provider_balance import BalanceHttpResponse
 from tests.fakes import FakeProvider
 from carlo.model_usage import record_model_usage
 from carlo.provider import AgentResult
@@ -1077,3 +1082,350 @@ async def test_pi_settings_reject_policy_that_does_not_fit_available_models(
 
         current = await client.get("/api/settings/pi")
         assert current.json()["reserve_percent"] == 10
+
+
+# --- provider balance route -------------------------------------------------
+
+OPENROUTER_BALANCE_BASE = "https://openrouter.ai/api/v1"
+
+
+class RecordingBalanceTransport:
+    """Records the single request the balance route would make upstream."""
+
+    def __init__(self, response: BalanceHttpResponse):
+        self.response = response
+        self.calls: list[dict] = []
+
+    async def get(self, url, headers, *, timeout, max_bytes):
+        self.calls.append({"url": url, "headers": dict(headers)})
+        if isinstance(self.response, Exception):
+            raise self.response
+        return self.response
+
+
+def _install_balance_transport(monkeypatch, transport) -> None:
+    # Route the API route through the real adapter, with a fake transport.
+    from carlo import provider_balance
+
+    real_read = provider_balance.read_provider_balance
+
+    async def fake_read(kind, base_url, credential, **kwargs):
+        kwargs["transport"] = transport
+        return await real_read(kind, base_url, credential, **kwargs)
+
+    monkeypatch.setattr("carlo.api.read_provider_balance", fake_read)
+
+
+async def _add_provider(factory, **fields) -> int:
+    async with factory() as session:
+        provider = ModelProvider(**fields)
+        session.add(provider)
+        await session.commit()
+        return provider.id
+
+
+@pytest.mark.asyncio
+async def test_openrouter_balance_returns_live_remaining_without_secret_leak(
+    settings_app, monkeypatch, caplog
+) -> None:
+    app, factory, key = settings_app
+    cipher = CredentialCipher.from_base64(key)
+    encrypted = cipher.encrypt("sk-or-secret")
+    provider_id = await _add_provider(
+        factory,
+        name="OpenRouter",
+        slug="openrouter",
+        kind="openai-compatible",
+        base_url=OPENROUTER_BALANCE_BASE,
+        credential_ciphertext=encrypted.ciphertext,
+        credential_nonce=encrypted.nonce,
+    )
+    transport = RecordingBalanceTransport(
+        BalanceHttpResponse(
+            200, b'{"data": {"total_credits": 20, "total_usage": 7.25}}'
+        )
+    )
+    _install_balance_transport(monkeypatch, transport)
+    caplog.set_level(logging.DEBUG)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-password"},
+        )
+        response = await client.get(
+            f"/api/settings/model-providers/{provider_id}/balance"
+        )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body == {
+        "status": "available",
+        "currency": "USD",
+        "total_credits": "20",
+        "total_usage": "7.25",
+        "remaining": "12.75",
+        "checked_at": body["checked_at"],
+        "error_code": None,
+    }
+    assert len(transport.calls) == 1
+    call = transport.calls[0]
+    assert call["url"] == "https://openrouter.ai/api/v1/credits"
+    assert call["headers"]["Authorization"] == "Bearer sk-or-secret"
+    assert "sk-or-secret" not in response.text
+    assert "sk-or-secret" not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "response_body",
+    [
+        b"{not json",
+        b'{"data": {"total_credits": "20", "total_usage": 1}}',
+    ],
+)
+async def test_balance_upstream_error_stays_http_200_with_no_store(
+    settings_app, monkeypatch, response_body
+) -> None:
+    app, factory, key = settings_app
+    cipher = CredentialCipher.from_base64(key)
+    encrypted = cipher.encrypt("sk-or-secret")
+    provider_id = await _add_provider(
+        factory,
+        name="OpenRouter",
+        slug="openrouter",
+        kind="openai-compatible",
+        base_url=OPENROUTER_BALANCE_BASE,
+        credential_ciphertext=encrypted.ciphertext,
+        credential_nonce=encrypted.nonce,
+    )
+    transport = RecordingBalanceTransport(BalanceHttpResponse(200, response_body))
+    _install_balance_transport(monkeypatch, transport)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-password"},
+        )
+        response = await client.get(
+            f"/api/settings/model-providers/{provider_id}/balance"
+        )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["status"] == "error"
+    assert body["error_code"] == "invalid_response"
+    assert body["remaining"] is None
+    assert body["currency"] is None
+
+
+@pytest.mark.asyncio
+async def test_balance_timeout_is_a_safe_error_result(settings_app, monkeypatch) -> None:
+    app, factory, key = settings_app
+    cipher = CredentialCipher.from_base64(key)
+    encrypted = cipher.encrypt("sk-or-secret")
+    provider_id = await _add_provider(
+        factory,
+        name="OpenRouter",
+        slug="openrouter",
+        kind="openai-compatible",
+        base_url=OPENROUTER_BALANCE_BASE,
+        credential_ciphertext=encrypted.ciphertext,
+        credential_nonce=encrypted.nonce,
+    )
+    transport = RecordingBalanceTransport(TimeoutError("boom sk-or-secret"))
+    _install_balance_transport(monkeypatch, transport)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-password"},
+        )
+        response = await client.get(
+            f"/api/settings/model-providers/{provider_id}/balance"
+        )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert body["status"] == "error"
+    assert body["error_code"] == "timeout"
+    assert "sk-or-secret" not in response.text
+
+
+@pytest.mark.asyncio
+async def test_balance_requires_admin_and_never_calls_transport_before_auth(
+    settings_app, monkeypatch
+) -> None:
+    app, factory, _ = settings_app
+    provider_id = await _add_provider(
+        factory,
+        name="OpenRouter",
+        slug="openrouter",
+        kind="openai-compatible",
+        base_url=OPENROUTER_BALANCE_BASE,
+    )
+    async with factory() as session:
+        session.add(
+            User(
+                username="member",
+                password_hash=hash_password("member-password"),
+                role="member",
+            )
+        )
+        await session.commit()
+    transport = RecordingBalanceTransport(
+        BalanceHttpResponse(200, b'{"data": {"total_credits": 1, "total_usage": 0}}')
+    )
+    _install_balance_transport(monkeypatch, transport)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        anonymous = await client.get(
+            f"/api/settings/model-providers/{provider_id}/balance"
+        )
+        await client.post(
+            "/api/auth/login",
+            json={"username": "member", "password": "member-password"},
+        )
+        forbidden = await client.get(
+            f"/api/settings/model-providers/{provider_id}/balance"
+        )
+        await client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-password"},
+        )
+        missing = await client.get("/api/settings/model-providers/999999/balance")
+
+    assert anonymous.status_code == 401
+    assert forbidden.status_code == 403
+    assert missing.status_code == 404
+    assert transport.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,base_url,credential_mode,expected_status,expected_code",
+    [
+        ("pi-subscription", "https://example.test", "none", "subscription", None),
+        ("openai-compatible", "http://local.test/v1", "none", "unsupported", None),
+        (
+            "openai-compatible",
+            "https://openrouter.ai.evil.test/api/v1",
+            "none",
+            "unsupported",
+            None,
+        ),
+        (
+            "openai-compatible",
+            OPENROUTER_BALANCE_BASE,
+            "none",
+            "error",
+            "credential_missing",
+        ),
+        (
+            "openai-compatible",
+            OPENROUTER_BALANCE_BASE,
+            "undecryptable",
+            "error",
+            "credential_unavailable",
+        ),
+    ],
+)
+async def test_balance_safe_states_never_reach_the_transport(
+    settings_app, monkeypatch, kind, base_url, credential_mode, expected_status, expected_code
+) -> None:
+    app, factory, key = settings_app
+    fields = {
+        "name": "Safe",
+        "slug": f"safe-{credential_mode}-{expected_code or expected_status}",
+        "kind": kind,
+        "base_url": base_url,
+    }
+    if credential_mode == "undecryptable":
+        fields["credential_ciphertext"] = b"\x00" * 32
+        fields["credential_nonce"] = os.urandom(12)
+    provider_id = await _add_provider(factory, **fields)
+    transport = RecordingBalanceTransport(
+        BalanceHttpResponse(200, b'{"data": {"total_credits": 1, "total_usage": 0}}')
+    )
+    _install_balance_transport(monkeypatch, transport)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-password"},
+        )
+        response = await client.get(
+            f"/api/settings/model-providers/{provider_id}/balance"
+        )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert set(body) == {
+        "status",
+        "currency",
+        "total_credits",
+        "total_usage",
+        "remaining",
+        "checked_at",
+        "error_code",
+    }
+    assert body["status"] == expected_status
+    assert body["error_code"] == expected_code
+    assert transport.calls == []
+
+
+@pytest.mark.asyncio
+async def test_balance_does_not_change_provider_listing_payload(
+    settings_app, monkeypatch
+) -> None:
+    app, factory, key = settings_app
+    cipher = CredentialCipher.from_base64(key)
+    encrypted = cipher.encrypt("sk-or-secret")
+    provider_id = await _add_provider(
+        factory,
+        name="OpenRouter",
+        slug="openrouter",
+        kind="openai-compatible",
+        base_url=OPENROUTER_BALANCE_BASE,
+        credential_ciphertext=encrypted.ciphertext,
+        credential_nonce=encrypted.nonce,
+    )
+    transport = RecordingBalanceTransport(
+        BalanceHttpResponse(
+            200, b'{"data": {"total_credits": 20, "total_usage": 7.25}}'
+        )
+    )
+    _install_balance_transport(monkeypatch, transport)
+
+    async with AsyncClient(
+        transport=ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": "admin-password"},
+        )
+        before = await client.get("/api/settings/model-providers")
+        balance = await client.get(
+            f"/api/settings/model-providers/{provider_id}/balance"
+        )
+        after = await client.get("/api/settings/model-providers")
+
+    assert balance.status_code == 200
+    assert after.status_code == 200
+    assert after.json() == before.json()
+    assert "balance" not in before.json()[0]
+    assert "sk-or-secret" not in after.text

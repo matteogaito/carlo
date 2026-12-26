@@ -121,7 +121,11 @@ def main():
     os.close(pipe)
     try:
         code = child.wait()
-        os.write(writer, b"D" if code == 0 else b"F")
+        try:
+            os.write(writer, b"D" if code == 0 else b"F")
+        except OSError:
+            # Guardian may have already exited after killing the group; nothing left to notify.
+            pass
     finally:
         os.close(writer)
     if code != 0 or time.monotonic() >= deadline:

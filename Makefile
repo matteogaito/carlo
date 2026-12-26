@@ -40,11 +40,17 @@ worker:
 ui:
 	cd frontend && npm run dev
 
+# Mirror carlo-service.sh: prefer the npm-global Pi over an earlier PATH wrapper (e.g. Homebrew).
+NPM_GLOBAL_BIN := $(shell npm prefix -g 2>/dev/null)/bin
+ifneq ($(wildcard $(NPM_GLOBAL_BIN)/pi),)
+test: export PATH := $(NPM_GLOBAL_BIN):$(PATH)
+endif
+
 test:
 	node --test extensions/*.test.mjs
-	cd backend && uv run python -m compileall -q carlo
-	cd backend && uv run pytest -q
-	cd backend && uv run alembic check
+	cd backend && .venv/bin/python -m compileall -q carlo
+	cd backend && .venv/bin/python -m pytest -q
+	cd backend && .venv/bin/python -m alembic check
 	cd frontend && npm test
 	cd frontend && npm run build
 

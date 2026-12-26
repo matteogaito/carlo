@@ -96,8 +96,10 @@ def snapshot_project_report(project: Path, report: Path, started_ns: int, finish
 
 
 def _read_file_reports(directory: Path, prefix: str, cases: list, screenshots: list, errors: list) -> None:
+    # shortcut: resolve ancestors once so report dirs under symlinked prefixes (macOS TMPDIR) work; still reject files escaping the dir.
+    root = directory.resolve()
     for path in sorted(directory.iterdir()):
-        if path.suffix.lower() == ".xml" and path.resolve() == path and path.is_file():
+        if path.suffix.lower() == ".xml" and path.resolve().is_relative_to(root) and path.is_file():
             try:
                 with path.open("rb") as report:
                     content = report.read(8_000_001)
