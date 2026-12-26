@@ -75,6 +75,20 @@ def test_root_git_skill_is_a_package_resource(tmp_path: Path) -> None:
     )
     assert located == root
     assert PiPackageManager._resources(root, PiPackageManager._manifest(root))["skills"] == ["kor"]
+    assert PiPackageManager.skill_file(root, "kor") == root.resolve() / "SKILL.md"
+
+
+def test_standard_rejects_skill_symlink_outside_package(tmp_path: Path) -> None:
+    from carlo.pi_packages import PiPackageError, PiPackageManager
+
+    root = tmp_path / "package"
+    skill = root / "skills" / "example" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    (root / "package.json").write_text('{"name":"example"}')
+    (tmp_path / "other").write_text("outside")
+    skill.symlink_to(tmp_path / "other")
+    with pytest.raises(PiPackageError, match="escapes"):
+        PiPackageManager.skill_file(root, "example")
 
 
 @pytest.mark.asyncio

@@ -169,6 +169,7 @@ class DiscoveryRuntime:
                             terminal_tool,
                         ),
                         workflow_skill=workflow_skill,
+                        project=project,
                     )
                     if profile
                     else AgentProfile(
@@ -510,7 +511,7 @@ class DiscoveryRuntime:
                 try:
                     profile = await resolve_agent_profile(
                         session, profile_record, self.credential_cipher,
-                        workflow_skill="carlo-planning",
+                        workflow_skill="carlo-planning", project=discovery.project,
                     ) if profile_record else AgentProfile("plan", None, None, ("read", "bash", "grep", "find", "ls"), ("carlo-planning",))
                     handoff = json.dumps({
                         "summary": discovery.state.get("summary"),

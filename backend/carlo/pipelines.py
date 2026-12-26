@@ -6,11 +6,11 @@ from uuid import uuid4
 from fastapi import HTTPException
 from sqlalchemy import select
 
-from . import resources
+from . import resources, standards
 from .actions import ActionConfigError, load_catalog
 from .models import (
     ActionRun, ActionStep, AgentProfile, Discovery, DiscoveryMessage, DiscoveryTurn,
-    Event, PlanRevision, Project, User,
+    Event, PiRuntimeSettings, PlanRevision, Project, User,
 )
 
 TEST_STEPS = ["make test", "BuildKit → Zot"]
@@ -21,9 +21,20 @@ def reference(item):
     return {"id": item.id, "name": item.name, "version": item.updated_at.isoformat()}
 
 
-def release(project, items, *, environment="prod"):
+async def release(session, project, items, *, environment="prod"):
     if environment not in ("prod", "test"):
         raise HTTPException(422, "Unknown deployment environment")
+    runtime = await session.get(PiRuntimeSettings, 1)
+    deployment = standards.effective(runtime, project)["deployment"]
+    if deployment == "disabled":
+        raise HTTPException(409, "Deployment is disabled for this project")
+    standard = {}
+    if deployment != standards.BUILTINS["deployment"]:
+        try:
+            policy = await standards.instructions(session, {"deployment": deployment})
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+        standard = {"standard": deployment, "standard_sha256": hashlib.sha256(policy["deployment"].encode()).hexdigest()}
     config = resources.bindings(project)
     name = resources.release_name(project)
     test = config.test_namespace or name + "-test"
@@ -33,6 +44,7 @@ def release(project, items, *, environment="prod"):
     slots = ["build", "registry", "test"] if environment == "test" else ["prod"]
     refs = {slot: reference(resources.selected(items, config, slot)) for slot in slots}
     return {
+        **standard,
         "environment": environment, "release": name, "resources": refs,
         "namespace": test if environment == "test" else prod,
         "build_namespace": config.build_namespace,
@@ -43,7 +55,7 @@ async def authorize(session, task, plan, user):
     if task.parent_task_id:
         raise HTTPException(409, "Only a root plan can authorize deployment")
     project = await session.get(Project, task.project_id)
-    spec = release(project, await resources.inventory(session), environment="test")
+    spec = await release(session, project, await resources.inventory(session), environment="test")
     plan.metadata_json = {**plan.metadata_json, "pipeline": {**spec, "user_id": user.id}}
 
 
@@ -99,7 +111,7 @@ async def preview(session, project, workflow=None, source=None):
         if prior.get("environment") != "test" or not prior.get("verified") or not prior.get("image"):
             raise HTTPException(409, "An image verified in test is required")
         sha = run.commit_sha
-        spec = release(project, items)
+        spec = await release(session, project, items)
         if spec["namespace"] == prior["namespace"]:
             raise HTTPException(409, "Production cannot target the verified test namespace")
         spec.update(image=prior["image"], source=source, task_id=prior.get("task_id"))
@@ -116,7 +128,7 @@ async def preview(session, project, workflow=None, source=None):
             spec = {"environment": "workflow", "workflow": workflow,
                     "resources": {item.name: reference(item) for item in values}}
         else:
-            spec = release(project, items, environment="test")
+            spec = await release(session, project, items, environment="test")
     data = {"project_id": project.id, "commit": sha, "pipeline": spec}
     return {**data, "token": hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()}
 

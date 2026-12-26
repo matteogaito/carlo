@@ -152,7 +152,9 @@ class PipelineRunner:
                 inputs = resources.inputs(items, resources.bindings(project))
                 actual = {"resources": {item.name: pipelines.reference(item) for item in inputs}}
             else:
-                actual = pipelines.release(project, items, environment=self.spec["environment"])
+                actual = await pipelines.release(session, project, items, environment=self.spec["environment"])
+                if self.spec.get("standard") != actual.get("standard"):
+                    raise PipelineError("Deployment standard changed. Review the destination again.")
             if any(self.spec.get(k) != v for k, v in actual.items()):
                 raise PipelineError("Pipeline settings changed. Review the destination again.")
             for slot, ref in actual["resources"].items():

@@ -29,16 +29,16 @@ async def run(profile_name: str, project: str) -> int:
             record = await session.scalar(select(AgentProfile).where(AgentProfile.name == profile_name))
             if record is None or not record.active or record.provider != "pi":
                 raise ProviderError(f"no active Pi profile named {profile_name!r}")
-            projects = (await session.execute(select(Project.key, Project.repository_path))).all()
-            path = next((path for key, path in projects if key == project.upper()), project)
+            projects = (await session.scalars(select(Project))).all()
+            path = next((item.repository_path for item in projects if item.key == project.upper()), project)
             checkout = Path(path).expanduser().resolve()
             if not (checkout / ".git").exists():
                 raise ProviderError(f"project must be a Git checkout root or registered key: {project}")
-            registered = any(Path(path).resolve() == checkout for _, path in projects)
+            registered = next((item for item in projects if Path(item.repository_path).resolve() == checkout), None)
             key = settings.credential_encryption_key
             cipher = CredentialCipher.from_base64(key) if key and "CHANGE_ME" not in key else None
             default_tools = READ_ONLY_TOOLS if profile_name in {"plan", "technical-plan"} else IMPLEMENTATION_TOOLS
-            profile = await resolve_agent_profile(session, record, cipher, default_tools=default_tools)
+            profile = await resolve_agent_profile(session, record, cipher, default_tools=default_tools, project=registered)
             if profile_name == "technical-plan":
                 tools = tuple(tool for tool in profile.tools if tool in READ_ONLY_TOOLS)
                 profile = replace(profile, tools=tools, permissions={**profile.permissions, "tools": list(tools)})

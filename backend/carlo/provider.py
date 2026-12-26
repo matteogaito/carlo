@@ -176,6 +176,8 @@ class AgentProfile:
     permissions: dict[str, Any] = field(default_factory=dict)
     context_policy: dict[str, Any] = field(default_factory=dict)
     execution_policy: dict[str, Any] = field(default_factory=dict)
+    standards: dict[str, str] = field(default_factory=dict)
+    standard_instructions: dict[str, str] = field(default_factory=dict, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -674,7 +676,10 @@ class PiProvider:
                                                         "max_cost_usd": profile.execution_policy.get("max_cost_usd")})
         executable = shutil.which(self.executable)
         configuration["runtime_executable"] = str(Path(executable).resolve()) if executable else self.executable
-        configuration["project_delivery_policy"] = PROJECT_DELIVERY_PROMPT.read_text()
+        policy = PROJECT_DELIVERY_PROMPT.read_text()
+        for kind, content in profile.standard_instructions.items():
+            policy += f"\n## {kind.title()} standard\n\n{content}\n"
+        configuration["project_delivery_policy"] = policy
         if profile.name == COMPLETE_PROFILE:
             configuration["interactive_workflow"] = f"{COMPLETE_WORKFLOW}\n\n{VISUAL_DESIGN_PROMPT.read_text()}"
         return configuration

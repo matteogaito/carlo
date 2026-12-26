@@ -1,12 +1,14 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { t } from './i18n'
-import type { Api, PipelineResource, Project, PipelineConfig } from './api'
+import type { AgentPackage, Api, PipelineResource, Project, PipelineConfig } from './api'
+import { StandardFields, readStandards } from './StandardFields'
 
 type Kind = PipelineResource['kind']
 const kinds: Kind[] = ['kubernetes', 'registry', 'variable', 'secret', 'file']
 
 export function PipelineDialog({ api, project, close }: {api: Api; project: Project | null; close: () => void}) {
   const [items, setItems] = useState<PipelineResource[]>([])
+  const [packages, setPackages] = useState<AgentPackage[]>([])
   const [settings, setSettings] = useState<Awaited<ReturnType<Api['pipeline']>>>()
   const [editing, edit] = useState<PipelineResource>()
   const [kind, setKind] = useState<Kind>('kubernetes')
@@ -18,7 +20,10 @@ export function PipelineDialog({ api, project, close }: {api: Api; project: Proj
 
   useEffect(() => {
     api.resources().then(setItems).catch(e => setError(e.message))
-    if (project) api.pipeline(project.id).then(setSettings).catch(e => setError(e.message))
+    if (project) Promise.all([api.pipeline(project.id), api.listPackages()]).then(([config, catalog]) => {
+      setSettings(config)
+      setPackages(catalog)
+    }).catch(e => setError(e.message))
   }, [api, project])
 
   async function apply(action: () => Promise<void>) {
@@ -43,6 +48,7 @@ export function PipelineDialog({ api, project, close }: {api: Api; project: Proj
     void apply(async () => {
       if (project) {
         const config: PipelineConfig = {
+          standards: readStandards(data),
           build: Number(field('build')) || null, test: Number(field('test')) || null,
           prod: Number(field('prod')) || null, registry: Number(field('registry')) || null,
           inputs: data.getAll('inputs').map(Number), build_namespace: field('build_namespace'),
@@ -91,6 +97,9 @@ export function PipelineDialog({ api, project, close }: {api: Api; project: Proj
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {project ? settings && <form className="runner-form" onSubmit={save}>
+        <fieldset><legend>{t('standards.title')}</legend>
+          <StandardFields packages={packages} value={settings.config.standards} defaults={settings.defaults} />
+        </fieldset>
         {(['registry', 'build', 'test', 'prod'] as const).map(slot => {
           const options = items.filter(i => i.kind === (slot === 'registry' ? 'registry' : 'kubernetes'))
           const inherited = options.find(i => i.is_default)

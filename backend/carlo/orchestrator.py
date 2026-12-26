@@ -34,6 +34,7 @@ from .models import (
     Escalation,
     Event,
     PlanRevision,
+    Project,
     Task,
     ValidationRun,
 )
@@ -669,7 +670,7 @@ class ImplementationPipeline:
             focused_retry = True
             parent_failure = recovered.parent_failed
         coding_profile_id = await self._coding_profile_id(task_id, implementation, coder_expert)
-        selected_profile = await self._resolve_profile(coding_profile_id)
+        selected_profile = await self._resolve_profile(coding_profile_id, project=task.project)
         policy = selected_profile.execution_policy
         start = await self._next_attempt_number(task_id)
         attempts_used = max(0, start - 1 - previous_cycle_attempt)
@@ -761,6 +762,7 @@ class ImplementationPipeline:
             coding_profile_id = await self._coding_profile_id(task_id, implementation, coder_expert)
             implementation_profile = await self._resolve_profile(
                 coding_profile_id,
+                project=task.project,
                 extra_skills=tuple(
                     resource for resource in (
                         *plan.metadata_json.get("packages", []),
@@ -1027,7 +1029,7 @@ class ImplementationPipeline:
                     strategy = await self._escalate(
                         task,
                         plan,
-                        await self._resolve_profile(escalation.id),
+                        await self._resolve_profile(escalation.id, project=task.project),
                         worktree,
                         stalled.reason,
                         history,
@@ -1047,7 +1049,7 @@ class ImplementationPipeline:
             count = await self._work_package_escalation_count(task_id)
             if count < policy.get("max_escalations", self.max_escalations):
                 outcome = await self._escalate_work_package(
-                    task, plan, await self._resolve_profile(escalation.id), worktree, packages[0],
+                    task, plan, await self._resolve_profile(escalation.id, project=task.project), worktree, packages[0],
                     f"Retry failed Advisor response: {resume_advisor['error']}" if resume_advisor
                     else "parent_validation_failed" if parent_failure
                     else output_limit_reason or (detect_stall(history).reason if detect_stall(history) else "local_attempts_exhausted"), history,
@@ -1179,7 +1181,7 @@ class ImplementationPipeline:
         ]
         if record is None:
             raise RuntimeError("technical planning profile is missing")
-        profile = await self._resolve_profile(record.id)
+        profile = await self._resolve_profile(record.id, project=task.project)
         profile = replace(profile, tools=tuple(
             tool for tool in profile.tools if tool in {"read", "grep", "find", "ls"}
         ))
@@ -1833,6 +1835,7 @@ class ImplementationPipeline:
         self,
         profile_id: int,
         extra_skills: tuple[str, ...] = (),
+        *, project: Project | None = None,
     ) -> AgentProfile:
         async with self.session_factory() as session:
             record = await session.get(AgentProfileRecord, profile_id)
@@ -1845,6 +1848,7 @@ class ImplementationPipeline:
                 record,
                 self.credential_cipher,
                 extra_skills=extra_skills,
+                project=project,
                 default_tools=IMPLEMENTATION_TOOLS,
             )
 

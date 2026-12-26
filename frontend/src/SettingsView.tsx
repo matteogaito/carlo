@@ -1,6 +1,7 @@
 import { t, tr, useLocale, getLocale, LanguageSelector } from './i18n'
 import { FormEvent, useCallback, useEffect, useState } from 'react'
 import { profileLabel } from './agentProfiles'
+import { StandardFields, readStandards } from './StandardFields'
 
 import type {
   AgentProfileSettings,
@@ -20,7 +21,8 @@ export function SettingsView({ api, event, setError }: {
   setError: (message: string) => void
 }) {
   useLocale()
-  const [section, setSection] = useState<'models' | 'agents'>('models')
+  const [section, setSection] = useState<'models' | 'agents' | 'standards'>('models')
+  const [standardsSaved, setStandardsSaved] = useState(false)
   const [providers, setProviders] = useState<ModelProvider[]>([])
   const [models, setModels] = useState<AvailableModel[]>([])
   const [profiles, setProfiles] = useState<AgentProfileSettings[]>([])
@@ -101,11 +103,26 @@ export function SettingsView({ api, event, setError }: {
       <nav aria-label={t("settings.settings_sections")}>
         <button className={section === 'models' ? 'active' : ''} onClick={() => setSection('models')}>{t("settings.models")}</button>
         <button className={section === 'agents' ? 'active' : ''} onClick={() => setSection('agents')}>{t("settings.coding_agents")}</button>
+        <button className={section === 'standards' ? 'active' : ''} onClick={() => setSection('standards')}>{t('standards.title')}</button>
       </nav>
       <LanguageSelector />
     </header>
 
-    {section === 'models' ? <>
+    {section === 'standards' ? pi && <section className="settings-section default-resources">
+      <header><h2>{t('standards.defaults')}</h2></header>
+      <p>{t('standards.description')}</p>
+      <form key={JSON.stringify(pi.standards)} onChange={() => setStandardsSaved(false)} onSubmit={event => {
+        event.preventDefault()
+        setStandardsSaved(false)
+        const standards = readStandards(new FormData(event.currentTarget))
+        void saveDefaults({ standards }).then(setStandardsSaved)
+      }}>
+        <StandardFields packages={packages} value={pi.standards} />
+        <div className="profile-save"><button type="submit">{t('ci.save')}</button>
+          {standardsSaved && <span role="status">{t('settings.saved')}</span>}
+        </div>
+      </form>
+    </section> : section === 'models' ? <>
       <ChatGPTConnection api={api} connected={providers.some(provider => provider.kind === 'pi-subscription' && provider.active)} reload={load} />
       <section className="settings-section">
         <header><div><span>{t("settings.connections")}</span><h2>{t("settings.model_providers")}</h2></div><button onClick={() => setAdding(true)}>{t("settings.provider")}</button></header>
@@ -216,21 +233,27 @@ function DefaultResources({ value, packages, skills, save, add, remove, action, 
   const [saved, setSaved] = useState(false)
   const [deleted, setDeleted] = useState(false)
   return <section className="settings-section default-resources">
-    <header><div><span>{t("settings.every_session")}</span><h2>{t("settings.global_pi_packages")}</h2></div><button onClick={add}>{t("settings.package")}</button></header>
+    <header><h2>{t("settings.global_pi_packages")}</h2><button onClick={add}>{t("settings.package")}</button></header>
     <p>{t("settings.carlo_installs_these_explicit_pi_package_sources_and")}</p>
     {deleted && <div className="profile-save"><span role="status" aria-label={t("settings.package_deleted")}>{t("settings.deleted")}</span></div>}
-    <div className="package-grid">{packages.map((item) => <article className="package-card" key={item.name}>
-      <header><div><b>{item.name}</b><small>{item.source}</small></div><em className={(item.last_update_status || '').toLowerCase()}>{item.last_update_status || t("settings.never")}</em></header>
-      <p>{item.active_version ? item.active_version.slice(0, 16) : t("settings.not_installed")} · {item.pinned ? t("settings.pinned") : t("settings.unpinned")}</p>
-      {item.last_update_error && <p className="provider-error">{item.last_update_error}</p>}
-      {!!item.resources?.skills?.length && <small>{tr("settings.skills", { value: item.resources.skills.join(' · ') })}</small>}
+    <ul className="package-list" role="list">{packages.map((item) => <li className="package-row" key={item.name}>
+      <div className="package-info">
+        <b>{item.name}</b>
+        {item.source !== item.name && <small>{item.source}</small>}
+        <div className="package-meta">
+          <small>{item.active_version ? item.active_version.slice(0, 16) : t("settings.not_installed")} · {item.pinned ? t("settings.pinned") : t("settings.unpinned")}</small>
+          <em className={(item.last_update_status || '').toLowerCase()}>{item.last_update_status || t("settings.never")}</em>
+        </div>
+        {item.last_update_error && <p className="provider-error">{item.last_update_error}</p>}
+        {!!item.resources?.skills?.length && <small>{tr("settings.skills", { value: item.resources.skills.join(' · ') })}</small>}
+      </div>
       <footer>
         <label className="switch">{tr("settings.default", { value: <input type="checkbox" checked={!!item.is_default} disabled={!item.id || item.enabled === false} onChange={(event) => void action(() => api.updatePackage(item.id!, { is_default: event.target.checked }))} /> })}</label>
         <button disabled={!item.id} onClick={() => void action(() => api.refreshPackage(item.id!))}>{t("app.update_now")}</button>
         <button disabled={!item.id} onClick={() => item.id && void action(() => api.updatePackage(item.id!, { enabled: item.enabled === false }))}>{item.enabled === false ? t("settings.enable") : t("settings.disable")}</button>
         <button aria-label={t("settings.delete_2", { name: item.name })} className="danger" disabled={!item.id} onClick={() => item.id && window.confirm(t("settings.delete_from_carlo_historical_session_artifacts_will_be", { name: item.name })) && void remove(item.id).then(setDeleted)}>{t("settings.delete")}</button>
       </footer>
-    </article>)}</div>
+    </li>)}</ul>
     {!packages.length && <div className="settings-empty"><b>{t("settings.no_pi_packages")}</b><p>{t("settings.add_an_npm_or_git_package_source")}</p></div>}
     <form key={value.default_skills.join(',')} onChange={() => setSaved(false)} onSubmit={(event) => {
       event.preventDefault()

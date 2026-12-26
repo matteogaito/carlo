@@ -35,8 +35,7 @@ still apply.
 
 ## Local delivery and integration
 
-Backend services build their production container through their own Makefile;
-projects provide a working Compose startup for their local stack. Follow the
+Follow the selected development and deployment standards, the
 approved delivery contract and shared project-delivery policy for native clients,
 manual Actions and automatic final integration checks. Keep lasting Compose
 services and persistent data independent of disposable Action checkouts.

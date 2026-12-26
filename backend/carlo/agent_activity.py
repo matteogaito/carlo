@@ -63,6 +63,9 @@ def execution_configuration(profile: Any, *, resource_revisions: dict | None = N
         "model": metadata, "effort": profile.effort, "tools": list(profile.tools),
         "pi_tools": [tool for tool in profile.tools if tool not in {"grep", "find", "ls"}],
         "permissions": public_metadata(profile.permissions), "skills": list(profile.skills),
+        "standards": {kind: {"selection": profile.standards[kind],
+                             "sha256": hashlib.sha256(content.encode()).hexdigest()}
+                      for kind, content in profile.standard_instructions.items()},
         "packages": [public_metadata(asdict(package)) if is_dataclass(package) else package for package in profile.packages],
         "context_policy": public_metadata(profile.context_policy), "execution_policy": dict(profile.execution_policy),
         "resource_revisions": dict(resource_revisions or {}), "skill_revisions": dict(skill_revisions or {}),

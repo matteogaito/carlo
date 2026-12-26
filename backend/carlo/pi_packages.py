@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import tempfile
+from collections.abc import Iterator
 from glob import has_magic
 from dataclasses import dataclass
 from pathlib import Path
@@ -182,49 +183,73 @@ class PiPackageManager:
             "themes": [],
         }
         for kind in result:
-            entries = declared.get(kind)
-            if entries is None:
-                conventional = package_root / kind
-                entries = [f"./{kind}"] if conventional.exists() else []
-            if not isinstance(entries, list) or not all(
-                isinstance(entry, str) for entry in entries
-            ):
-                raise PiPackageError(f"invalid Pi {kind} manifest")
-            exclusions = [entry[1:].removeprefix("./") for entry in entries if entry.startswith("!")]
-            for entry in (entry for entry in entries if not entry.startswith("!")):
-                clean = entry.removeprefix("./")
-                matches = list(package_root.glob(clean)) if has_magic(clean) else [package_root / clean]
-                matches = [
-                    path for path in matches
-                    if not any(path.relative_to(package_root).match(pattern) for pattern in exclusions)
-                ]
-                if not matches:
-                    raise PiPackageError(f"Pi package resource is missing: {clean}")
-                for candidate in matches:
-                    path = candidate.resolve()
-                    try:
-                        path.relative_to(package_root.resolve())
-                    except ValueError as error:
-                        raise PiPackageError("Pi package resource escapes its root") from error
-                    if not path.exists():
-                        raise PiPackageError(f"Pi package resource is missing: {clean}")
-                    if kind == "skills":
-                        skill_files = [path] if path.is_file() and path.name == "SKILL.md" else path.rglob("SKILL.md")
-                        result[kind].extend(skill.parent.name for skill in skill_files)
-                    elif path.is_dir():
-                        suffixes = {
-                            "extensions": {".js", ".ts"},
-                            "prompts": {".md"},
-                            "themes": {".json"},
-                        }[kind]
-                        result[kind].extend(
-                            str(item.relative_to(package_root))
-                            for item in path.rglob("*")
-                            if item.is_file() and item.suffix in suffixes
-                        )
-                    else:
-                        result[kind].append(str(path.relative_to(package_root)))
+            if kind == "skills":
+                result[kind] = [file.parent.name for file in PiPackageManager._skill_files(package_root, declared)]
+                continue
+            for path in PiPackageManager._resource_paths(package_root, declared, kind):
+                if path.is_dir():
+                    suffixes = {
+                        "extensions": {".js", ".ts"},
+                        "prompts": {".md"},
+                        "themes": {".json"},
+                    }[kind]
+                    result[kind].extend(
+                        str(item.relative_to(package_root))
+                        for item in path.rglob("*")
+                        if item.is_file() and item.suffix in suffixes
+                    )
+                else:
+                    result[kind].append(str(path.relative_to(package_root)))
         return {key: list(dict.fromkeys(values)) for key, values in result.items()}
+
+    @staticmethod
+    def _resource_paths(package_root: Path, declared: dict, kind: str) -> Iterator[Path]:
+        entries = declared.get(kind)
+        if entries is None:
+            conventional = package_root / kind
+            entries = [f"./{kind}"] if conventional.exists() else []
+        if not isinstance(entries, list) or not all(
+            isinstance(entry, str) for entry in entries
+        ):
+            raise PiPackageError(f"invalid Pi {kind} manifest")
+        exclusions = [entry[1:].removeprefix("./") for entry in entries if entry.startswith("!")]
+        for entry in (entry for entry in entries if not entry.startswith("!")):
+            clean = entry.removeprefix("./")
+            matches = list(package_root.glob(clean)) if has_magic(clean) else [package_root / clean]
+            matches = [
+                path for path in matches
+                if not any(path.relative_to(package_root).match(pattern) for pattern in exclusions)
+            ]
+            if not matches:
+                raise PiPackageError(f"Pi package resource is missing: {clean}")
+            for candidate in matches:
+                path = candidate.resolve()
+                try:
+                    path.relative_to(package_root.resolve())
+                except ValueError as error:
+                    raise PiPackageError("Pi package resource escapes its root") from error
+                if not path.exists():
+                    raise PiPackageError(f"Pi package resource is missing: {clean}")
+                yield path
+
+    @staticmethod
+    def _skill_files(package_root: Path, declared: dict) -> Iterator[Path]:
+        for path in PiPackageManager._resource_paths(package_root, declared, "skills"):
+            files = [path] if path.is_file() else path.rglob("SKILL.md")
+            for file in files:
+                if file.name == "SKILL.md" and file.is_file():
+                    if not file.resolve().is_relative_to(package_root.resolve()):
+                        raise PiPackageError("Pi skill escapes its package")
+                    yield file
+
+    @staticmethod
+    def skill_file(package_root: Path, name: str) -> Path:
+        declared = PiPackageManager._manifest(package_root).get("pi") or {}
+        matches = {file for file in PiPackageManager._skill_files(package_root, declared)
+                   if file.parent.name == name}
+        if len(matches) != 1:
+            raise PiPackageError("Standard requires one matching SKILL.md")
+        return matches.pop()
 
     @staticmethod
     def _safe_identity(identity: str) -> str:

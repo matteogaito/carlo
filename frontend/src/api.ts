@@ -329,7 +329,10 @@ export type PipelineResource = {
   is_default: boolean
 }
 
+export type Standards = { development?: string | null; deployment?: string | null }
+
 export type PipelineConfig = {
+  standards?: Standards
   registry: number | null
   build: number | null
   test: number | null
@@ -485,6 +488,7 @@ export interface AvailableModel {
 }
 
 export interface PiSettings {
+  standards?: Standards
   compaction_enabled: boolean
   reserve_percent: number
   keep_recent_percent: number
@@ -616,7 +620,7 @@ export interface Api {
   saveResource(input: Omit<PipelineResource, 'id'> & {encoded?: boolean}, id?: number): Promise<PipelineResource>
   deleteResource(id: number): Promise<void>
   testResource(id: number, namespace: string): Promise<{ok: boolean; build?: boolean; deploy?: boolean}>
-  pipeline(projectId: number): Promise<{config: PipelineConfig; release: string}>
+  pipeline(projectId: number): Promise<{config: PipelineConfig; release: string; defaults: Standards}>
   savePipeline(projectId: number, input: PipelineConfig): Promise<PipelineConfig>
   previewPipeline(projectId: number, input: PipelineRequest): Promise<PipelinePreview>
   runPipeline(projectId: number, input: PipelineRequest & { token: string; confirm_production?: true }): Promise<ActionRun>

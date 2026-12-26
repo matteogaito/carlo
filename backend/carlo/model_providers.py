@@ -24,7 +24,9 @@ from .models import (
     ModelProvider,
     PiRuntimeSettings,
     PiPackage,
+    Project,
 )
+from . import standards
 from .model_usage import model_pricing
 
 MODEL_CATALOG_LIMIT = 8 * 1024 * 1024
@@ -47,7 +49,7 @@ def available_profile_skills() -> set[str]:
         path.parent.name
         for path in (Path(__file__).resolve().parents[2] / "skills").glob("*/SKILL.md")
     }
-    return bundled | set(MANAGED_PROFILE_SKILLS)
+    return (bundled - set(standards.BUILTINS.values())) | set(MANAGED_PROFILE_SKILLS)
 
 
 def required_profile_skills(name: str) -> tuple[str, ...]:
@@ -186,11 +188,17 @@ async def resolve_agent_profile(
     extra_skills: tuple[str, ...] = (),
     default_tools: tuple[str, ...] = READ_ONLY_TOOLS,
     workflow_skill: str | None = None,
+    project: Project | None = None,
 ) -> Any:
     from .provider import AgentProfile, ResolvedModel, ResolvedPiPackage
 
     tools = tuple(record.permissions.get("tools", default_tools))
     runtime = await session.get(PiRuntimeSettings, 1)
+    selections = standards.effective(runtime, project)
+    try:
+        instructions = await standards.instructions(session, selections)
+    except ValueError as error:
+        raise ModelProviderError(str(error)) from error
     records = list(
         await session.scalars(
             select(PiPackage)
@@ -332,6 +340,8 @@ async def resolve_agent_profile(
         pricing, pricing_source = None, "subscription"
     return AgentProfile(
         profile_id=record.id,
+        standards=selections,
+        standard_instructions=instructions,
         name=record.name,
         model=None,
         effort=record.effort,

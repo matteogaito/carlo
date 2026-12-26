@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .actions import minimal_environment
 from .model_providers import CredentialCipher
 from .models import PipelineResource, Project
+from .standards import Standards
 
 Resource = PipelineResource
 DEFAULT_KINDS = ("kubernetes", "registry")
@@ -37,6 +38,7 @@ class ResourceInput(BaseModel):
 
 class Bindings(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    standards: Standards = Field(default_factory=Standards)
     build: int | None = None
     test: int | None = None
     prod: int | None = None

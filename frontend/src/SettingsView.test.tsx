@@ -2,9 +2,43 @@ import { cleanup, render, screen, within, waitFor } from '@testing-library/react
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SettingsView } from './SettingsView'
+import { PipelineDialog } from './PipelineDialog'
 import type { Api } from './api'
 
 afterEach(cleanup)
+
+it('selects a packaged standard globally and can override just deployment for one project', async () => {
+  const updatePiSettings = vi.fn()
+  const savePipeline = vi.fn()
+  const api = {
+    ...connectionApi(), updatePiSettings, savePipeline, resources: async () => [],
+    listPackages: async () => [
+      { id: 8, name: 'git:example', enabled: true, resources: { skills: ['example-deploy'] } },
+      { id: 9, name: 'git:inactive', enabled: false, resources: { skills: ['inactive'] } },
+    ],
+    getPiSettings: async () => ({ default_packages: [], default_skills: [], standards: {} }),
+    pipeline: async () => ({ config: { inputs: [], build_namespace: 'build' }, release: 'sample',
+      defaults: { development: 'carlo-development', deployment: '8:example-deploy' } }),
+  } as unknown as Api
+  const settings = render(<SettingsView api={api} event={null} setError={vi.fn()} />)
+  await userEvent.click(screen.getByRole('button', { name: 'Standards' }))
+  const deployment = await screen.findByLabelText('Deployment standard')
+  expect(screen.queryByText(/inactive/)).toBeNull()
+  await userEvent.selectOptions(deployment, '8:example-deploy')
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(updatePiSettings).toHaveBeenCalledWith({ standards: { development: 'carlo-development', deployment: '8:example-deploy' } })
+  settings.unmount()
+  const project = { id: 1, name: 'Example', key: 'EX', validation_commands: [],
+    repository_path: '/tmp/example', default_branch: 'main', integration_branch: 'carlo-Dev' }
+  render(<PipelineDialog api={api} project={project} close={vi.fn()} />)
+  const override = await screen.findByLabelText('Deployment standard') as HTMLSelectElement
+  expect(override.selectedOptions[0].textContent).toContain('example-deploy')
+  await userEvent.selectOptions(override, 'carlo-deploy')
+  await userEvent.click(screen.getByRole('button', { name: 'Save' }))
+  expect(savePipeline).toHaveBeenCalledWith(1, expect.objectContaining({
+    standards: { development: null, deployment: 'carlo-deploy' },
+  }))
+})
 
 function connectionApi() {
   return {

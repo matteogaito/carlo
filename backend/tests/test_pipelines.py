@@ -237,6 +237,18 @@ async def test_no_production_by_default(setup):
     assert (await client.put(BASE, json={"test_namespace": "demo"})).status_code == 422
 
 
+async def test_disabled_deployment_blocks_preview_and_queued_release(setup):
+    client, worker, _, _, _ = setup
+    run = await queue(client)
+    disabled = {"standards": {"deployment": "disabled"}}
+    assert (await client.put(BASE, json=disabled)).status_code == 200
+    assert (await client.post(BASE + "/preview", json={"environment": "test"})).status_code == 409
+    await worker.run_next()
+    result = (await client.get(f"/api/action-runs/{run['id']}")).json()
+    assert result["status"] == "failed"
+    assert "Deployment is disabled" in result["recent_output"]
+
+
 def test_resource_migration_round_trip():
     from alembic.migration import MigrationContext
     from alembic.operations import Operations

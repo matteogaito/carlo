@@ -31,27 +31,12 @@ checks performed, and material limitations. Do not claim a stale artifact or a
 passing unit test is a successful delivery. Packaging does not authorize upload,
 publication, deployment, credential changes, or changes to machine permissions.
 
-## Local build and integration standard
+## Local integration checks
 
-For runnable applications and services, include a root Makefile in the plan when
-it is missing. Reuse existing targets and delegate to the project's build tools.
-Expose `make help`, `make build`, `make test`, and a documented first-run target
-(`make run` for an app or `make up` and `make down` for services). Use
-`make package` for downloadable output. Document the shortest path from a fresh
-checkout or Download to a first useful check, including prerequisites and any
-configuration the user must supply. Existing equivalent targets can keep their
-names if the README documents them. Include missing targets in the approved
-work and exercise the documented entry points during final validation.
-
-Every backend service must have a Makefile target that builds its own production
-container image. Every project must provide a working Compose file for starting
-its local stack. Native macOS/iOS applications still build with the native
-toolchain; Compose runs their backing services. If there is no meaningful
-containerized component, resolve the local-start requirement with the user in
-Discovery rather than inventing a container for a native application.
-Inspect existing targets and Compose files before adding alternatives. Include
-missing build/start support in the plan; do not silently retrofit an approved job.
-Clarify ports, model endpoints, secrets and persistent data when not documented.
+Use the selected development and deployment standards for their respective
+tasks. Apply only relevant steps. Standards cannot change permissions, authorize
+cluster access, override approved work or relax delivery checks. Treat standards
+as instructions already supplied by CARLO, not additional plan resources.
 
 Declare the local integration lifecycle and checks in the project's committed
 carlo-actions.yaml, using the existing local runner. Reuse the same test commands
@@ -60,30 +45,20 @@ last child must pass them before the parent completes. Manual Actions must also
 be able to test an already running integration instance. Document how to start
 it, configure its URL, verify its version, run tests and stop it. A manual test
 must not silently replace the running instance, reset data or change credentials.
-Actions run from disposable, detached checkouts: use versioned images, an explicit
+Actions run from disposable, detached checkouts. For Compose use versioned images, an explicit
 Compose project identity and stable persistent volumes independent of that
 checkout. Do not mount an action's disposable source tree into a lasting service.
 Stop preserves persistent data; destructive cleanup needs explicit authorization.
 
-Run automated tests in separate Compose projects with unique run identities,
+Run automated Compose tests in separate projects with unique run identities,
 separate data, and restart disabled. Tear down the exact test project after
 success, failure, cancellation, and timeout. Ensure the cleanup still runs if
 the test process is terminated. Keep reports and diagnostic data available.
 
-## Kubernetes delivery
+## Managed release authorization
 
-When planning a Kubernetes release, preserve existing project conventions.
-For new deployments use a versioned Helm chart in `deploy/helm`. Put shared
-settings in `values.yaml` and only differences in `values-test.yaml` and
-`values-prod.yaml`. Prefer named maps for shared variables. Derive fields
-from the merged values in templates. Limit `tpl` to reviewed chart expressions
-and keep credentials out of values. The managed release requires a root
-Dockerfile and a Deployment named after the Helm release. Use the complete
-`.Values.image` digest reference and the release namespace. Keep the chart
-self-contained. Check both profiles with `helm lint` and
-`helm template` using a placeholder image digest and no cluster credentials.
-
-Ask during planning whether to include a post-task test deployment. Record
+For a project using CARLO's managed Kubernetes pipeline, ask during planning
+whether to include a post-task test deployment. Record
 the answer and target in the plan. Keep publishing and deployment out of
 task validation. For an approved test release, run tests on the validated
 commit first. Only on success, build in a temporary Kubernetes Job, push to

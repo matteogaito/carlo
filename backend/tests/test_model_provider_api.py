@@ -260,6 +260,56 @@ class FakePackageManager:
         )
 
 
+async def test_delivery_standards_inherit_and_override_per_project(settings_app, tmp_path):
+    from carlo.model_providers import resolve_agent_profile
+    from tests.fakes import add_managed_profiles
+
+    app, factory, _ = settings_app
+    skill = tmp_path / "skills" / "example-deploy" / "SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("Use deployments/<app>/chart")
+    (tmp_path / "package.json").write_text('{"name":"example","pi":{"skills":["./skills"]}}')
+    async with factory() as session:
+        profiles = await add_managed_profiles(session, "plan")
+        project = Project(name="Example", key="EX", repository_path=str(tmp_path))
+        package = PiPackage(source="git:example", identity="git:example", active_version="abc",
+                            active_artifact_path=str(tmp_path), resources={"skills": ["example-deploy"]})
+        session.add_all([project, package])
+        await session.commit()
+        selection = f"{package.id}:example-deploy"
+        pipeline = f"/api/projects/{project.id}/pipeline"
+        profile_id = profiles["plan"].id
+
+    async def resolve():
+        async with factory() as session:
+            return await resolve_agent_profile(session, await session.get(AgentProfile, profile_id),
+                                               None, project=await session.get(Project, project.id))
+
+    assert (await resolve()).standards["deployment"] == "carlo-deploy"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/api/auth/login", json={"username": "admin", "password": "admin-password"})
+        client.headers["Origin"] = "http://test"
+        defaults = {"standards": {"deployment": selection}}
+        assert (await client.patch("/api/settings/pi", json=defaults)).status_code == 200
+        path = f"/api/settings/pi-packages/{package.id}"
+        assert (await client.patch(path, json={"enabled": False})).status_code == 409
+        assert (await client.delete(path)).status_code == 409
+        profile = await resolve()
+        assert profile.standard_instructions["deployment"] == skill.read_text()
+        assert profile.standards["development"] == "carlo-development"
+        assert package.identity not in [item.identity for item in profile.packages]
+        assert (await client.get(pipeline)).json()["defaults"]["deployment"] == selection
+        invalid = {"standards": {"deployment": "/tmp/SKILL.md"}}
+        assert (await client.put(pipeline, json=invalid)).status_code == 422
+        assert (await client.put(pipeline, json={"standards": {"deployment": "carlo-deploy"}})).status_code == 200
+        assert "deploy/helm" in (await resolve()).standard_instructions["deployment"]
+        assert (await client.put(pipeline, json={"standards": {"deployment": "disabled"}})).status_code == 200
+        assert (await client.put(pipeline, json={})).status_code == 200
+        assert (await resolve()).standards["deployment"] == "disabled"
+        assert (await client.put(pipeline, json={"standards": {}})).status_code == 200
+        assert (await resolve()).standards["deployment"] == selection
+
+
 @pytest.fixture
 async def settings_app() -> AsyncIterator[tuple[object, async_sessionmaker[AsyncSession], str]]:
     engine = create_async_engine("postgresql+psycopg:///carlo_test")
@@ -507,6 +557,7 @@ async def test_model_and_pi_settings_api_exposes_effective_context_preview(
         )
         assert pi_settings.status_code == 200
         assert pi_settings.json() == {
+            "standards": {},
             "compaction_enabled": True,
             "reserve_percent": 15,
             "keep_recent_percent": 25,

@@ -41,7 +41,8 @@ from starlette.staticfiles import StaticFiles
 from .auth import InvalidCredentials, LoginThrottled, login, resolve_session, revoke_session
 from .subscription_auth import SubscriptionAuth, SubscriptionAuthError, KIND as SUBSCRIPTION_KIND, SLUG as SUBSCRIPTION_SLUG
 from .actions import ActionConfigError, load_catalog, preflight
-from . import pipelines, resources
+from . import pipelines, resources, standards
+from .standards import Standards
 from .config import Settings
 from .execution_policy import normalize_execution_policy
 from .validation_review import AMENDMENT, pending_validation_amendment
@@ -254,6 +255,7 @@ class AvailableModelUpdate(BaseModel):
 
 
 class PiRuntimeSettingsUpdate(BaseModel):
+    standards: Standards | None = None
     compaction_enabled: bool | None = None
     reserve_percent: int | None = Field(default=None, ge=1, le=90)
     keep_recent_percent: int | None = Field(default=None, ge=1, le=90)
@@ -1237,7 +1239,16 @@ def create_app(
     @api.get("/projects/{project_id}/pipeline")
     async def get_pipeline(project_id: int, session: AsyncSession = Depends(get_session)):
         project = await pipeline_project(session, project_id)
-        return {"config": resources.bindings(project), "release": resources.release_name(project)}
+        return {"config": resources.bindings(project), "release": resources.release_name(project),
+                "defaults": standards.effective(await _pi_settings(session), None)}
+
+    async def validate_standards(session: AsyncSession, selection: Standards) -> dict[str, str]:
+        values = selection.model_dump(exclude_none=True)
+        try:
+            await standards.instructions(session, values)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        return values
 
     @api.put("/projects/{project_id}/pipeline")
     async def save_pipeline(project_id: int, payload: resources.Bindings,
@@ -1251,9 +1262,14 @@ def create_app(
         name = resources.release_name(project)
         if (payload.test_namespace or name + "-test") == (payload.prod_namespace or name):
             raise HTTPException(422, "Test and production require distinct namespaces")
-        project.policies = {**project.policies, "cicd": payload.model_dump()}
+        config = payload.model_dump()
+        if "standards" in payload.model_fields_set:
+            config["standards"] = await validate_standards(session, payload.standards)
+        else:
+            config["standards"] = project.policies.get("cicd", {}).get("standards", {})
+        project.policies = {**project.policies, "cicd": config}
         await session.commit()
-        return payload
+        return config
 
     @api.post("/projects/{project_id}/pipeline/preview")
     async def preview_pipeline(project_id: int, payload: PipelineRequest,
@@ -1579,6 +1595,12 @@ def create_app(
             raise HTTPException(409, "Pi package identity already exists") from error
         return _pi_package_view(package)
 
+    async def check_package_change(session: AsyncSession, package_id: int, remaining: list[str]) -> None:
+        try:
+            await standards.check_package_change(session, package_id, remaining)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from error
+
     @api.patch("/settings/pi-packages/{package_id}")
     async def update_pi_package(
         package_id: int,
@@ -1589,6 +1611,8 @@ def create_app(
         if package is None:
             raise HTTPException(404, "Pi package not found")
         if payload.enabled is not None:
+            if not payload.enabled:
+                await check_package_change(session, package.id, [])
             package.enabled = payload.enabled
             if not payload.enabled:
                 package.is_default = False
@@ -1622,6 +1646,7 @@ def create_app(
             package.last_update_error = str(error)[-500:]
             await session.commit()
             raise HTTPException(502, str(error)) from error
+        await check_package_change(session, package.id, installed.resources.get("skills", []))
         package.active_version = installed.resolved_version
         package.active_artifact_path = installed.artifact_path
         package.resources = installed.resources
@@ -1656,6 +1681,7 @@ def create_app(
         )
         if assigned is not None or legacy_assignment is not None:
             raise HTTPException(409, "Pi package is assigned to an agent profile")
+        await check_package_change(session, package.id, [])
         runtime = await session.get(PiRuntimeSettings, 1)
         if runtime is not None:
             runtime.default_packages = [
@@ -2016,7 +2042,12 @@ def create_app(
                 raise HTTPException(422, f"unknown {field}: {', '.join(unknown)}")
             setattr(payload, field, list(dict.fromkeys(value)))
         for field in payload.model_fields_set:
-            setattr(pi_settings, field, getattr(payload, field))
+            if field == "standards":
+                if payload.standards is None:
+                    raise HTTPException(422, "standards cannot be null")
+                pi_settings.standards = await validate_standards(session, payload.standards)
+            else:
+                setattr(pi_settings, field, getattr(payload, field))
         models = (
             await session.scalars(
                 select(AvailableModel).where(AvailableModel.status == "AVAILABLE")
@@ -2844,6 +2875,7 @@ def create_app(
                 session,
                 profile,
                 credential_cipher,
+                project=task.project,
             )
             implementation_target = await implementation_planning_target(session)
         except ModelProviderError as error:
@@ -3884,6 +3916,7 @@ def _pi_settings_view(settings: PiRuntimeSettings) -> dict[str, Any]:
         "keep_recent_percent": settings.keep_recent_percent,
         "default_packages": settings.default_packages,
         "default_skills": settings.default_skills,
+        "standards": settings.standards,
     }
 
 

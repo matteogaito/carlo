@@ -138,6 +138,26 @@ its final checks. Pi reads the project Markdown and CARLO validates the
 delivery contract. Old unapproved plans need a complete replan.
 See [CARLO's delivery procedure](../DELIVERY.md).
 
+### Development and deployment standards
+
+**Settings → Standards** selects the default instructions for development and
+deployment independently. CARLO ships `carlo-development` and `carlo-deploy`.
+To use a custom standard, add its Git or npm source under **Settings → Coding
+agents → Global Pi packages**. Enable the package, leave **Default** unchecked
+and select the desired skill under **Standards**. CARLO reads the chosen
+`SKILL.md` directly. Keep it self-contained and within 32 KiB.
+
+Use **Actions → Pipeline settings** on a project to inherit each choice, select
+a different skill, or restore a built-in. **Deployment disabled** skips release
+planning and blocks managed Kubernetes releases, including queued runs.
+Reassign a selected skill before disabling or deleting its package.
+
+Discovery, planning, implementation and managed Pi terminals use the selected
+instructions. An unregistered checkout uses the global defaults. The standards
+guide file preparation. The managed runner still requires the chart layout,
+image digest and approval steps in **Project pipelines** below. Use the
+deployment procedure documented by the target repo for other release layouts.
+
 ### Local integration and Download
 
 New plans for runnable projects include a root Makefile with documented entry
@@ -146,8 +166,9 @@ there is a locally usable package, the plan includes a packaging target, a
 Download artifact and first-use instructions. Checkout-only plans explain how to
 try the delivered work from source.
 
-CARLO's shared agent policy requires a Makefile production-container build for
-each backend service and a working Compose setup for the project's local stack.
+The built-in development standard provides a Dockerfile and Makefile image
+target per backend service. Use Compose for local stacks with multiple services
+or containerized dependencies.
 Native clients keep their native toolchain. Planning includes missing support and
 asks about unresolved runtime configuration before approval. List integration
 checks in both `delivery.integration_commands` and `validation_commands` so

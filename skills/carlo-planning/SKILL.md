@@ -33,11 +33,8 @@ the agreed direction should guide subsequent tasks.
 
 ## Containers, local integration and downloads
 
-Apply the shared project-delivery policy supplied by CARLO. Plan a production
-container build through each backend service's Makefile and a working Compose
-startup for the project's local stack; keep native client builds on their native
-toolchain. Include missing support in approved work. Resolve a project without
-containerized components with the user instead of inventing a fake service.
+Apply CARLO's selected development and deployment standards when relevant.
+Include missing build and local startup support in approved work.
 Reuse committed carlo-actions.yaml commands for manual integration testing of
 the running instance and include the same checks in delivery.integration_commands
 and final validation_commands. Document startup, tested version, configuration,

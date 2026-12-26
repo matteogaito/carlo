@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from .models import AgentProfile, AgentProfilePackage, AvailableModel, Event, ModelProvider, PiPackage
 from .macos import screen_capture_ready, warnings
+from .standards import check_package_change
 from .model_providers import (
     COMPLETE_PROFILE,
     CredentialCipher,
@@ -95,6 +96,8 @@ async def refresh_managed_pi_packages(
             continue
         try:
             installed = await manager.install(package.source)  # type: ignore[attr-defined]
+            async with factory() as session:
+                await check_package_change(session, package.id, installed.resources.get("skills", []))
         except Exception as error:
             async with factory() as session:
                 current = await session.get(PiPackage, package.id)

@@ -326,6 +326,7 @@ class PiRuntimeSettings(TimestampMixin, Base):
         JSONB, default=lambda: ["ponytail"]
     )
     default_skills: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    standards: Mapped[dict[str, str]] = mapped_column(JSONB, default=dict, server_default="{}")
 
 
 class PiPackage(TimestampMixin, Base):
